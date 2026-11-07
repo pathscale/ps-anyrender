@@ -3,7 +3,18 @@ use std::sync::{Arc, Mutex};
 use anyrender::{Filter, NormalizedCoord, Paint, PaintRef, PaintScene, RenderContext};
 use glifo::FontEmbolden;
 use kurbo::{Affine, BezPath, Diagonal2, Rect, Shape, Stroke};
+#[cfg(feature = "filters")]
+use peniko::color::PremulRgba8;
 use peniko::{BlendMode, Color, Fill, FontData, ImageBrush, StyleRef};
+#[cfg(feature = "filters")]
+use vello_common::{
+    filter::{gaussian_blur::plan_decimated_blur, FilterData},
+    filter_effects::{EdgeMode, FilterPrimitive},
+    geometry::RectU16,
+    strip_generator::{StripGenerator, StripStorage},
+    tile::Tile,
+    util::{extract_scales, strip_bbox},
+};
 use vello_cpu::{ImageSource, PaintType, Pixmap};
 
 use crate::ImageCache;
@@ -11,6 +22,80 @@ use crate::ImageCache;
 const DEFAULT_TOLERANCE: f64 = 0.1;
 #[cfg(feature = "filters")]
 const MAX_BACKDROP_RENDERS: usize = 8;
+/// Pixel storage for the reusable capture target and all snapshots in one scene.
+#[cfg(feature = "filters")]
+const MAX_BACKDROP_PIXELS: usize = 128 * 1024 * 1024 / size_of::<PremulRgba8>();
+
+#[cfg(feature = "filters")]
+#[derive(Default)]
+struct BackdropSnapshots {
+    renders: usize,
+    retained_pixels: usize,
+    scratch: Option<Pixmap>,
+}
+
+#[cfg(feature = "filters")]
+impl BackdropSnapshots {
+    fn reset(&mut self) {
+        self.renders = 0;
+        self.retained_pixels = 0;
+    }
+
+    fn keep_scratch_for(&mut self, width: u16, height: u16) {
+        if self
+            .scratch
+            .as_ref()
+            .is_some_and(|scratch| (scratch.width(), scratch.height()) != (width, height))
+        {
+            self.scratch = None;
+        }
+    }
+
+    fn allocate(&mut self, region: RectU16, frame: RectU16) -> Option<Pixmap> {
+        let crop = region != frame;
+        let pixels = usize::from(region.width()) * usize::from(region.height());
+        let scratch_pixels = self.scratch.as_ref().map_or_else(
+            || {
+                if crop {
+                    usize::from(frame.width()) * usize::from(frame.height())
+                } else {
+                    0
+                }
+            },
+            |scratch| scratch.data().len(),
+        );
+        let retained_pixels = self.retained_pixels.checked_add(pixels)?;
+        if retained_pixels > MAX_BACKDROP_PIXELS {
+            return None;
+        }
+
+        let snapshot = if retained_pixels.checked_add(scratch_pixels)? > MAX_BACKDROP_PIXELS {
+            if crop {
+                return None;
+            }
+            // A full capture can take ownership of the frame-sized scratch.
+            self.scratch.take()?
+        } else {
+            let snapshot = try_backdrop_pixmap(region.width(), region.height())?;
+            if crop && self.scratch.is_none() {
+                self.scratch = Some(try_backdrop_pixmap(frame.width(), frame.height())?);
+            }
+            snapshot
+        };
+        self.retained_pixels = retained_pixels;
+        self.renders += 1;
+        Some(snapshot)
+    }
+}
+
+#[cfg(feature = "filters")]
+fn try_backdrop_pixmap(width: u16, height: u16) -> Option<Pixmap> {
+    let len = usize::from(width) * usize::from(height);
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len).ok()?;
+    pixels.resize(len, PremulRgba8::from_u32(0));
+    Some(Pixmap::from_parts(pixels, width, height))
+}
 
 fn anyrender_paint_to_vello_cpu_paint<'a>(
     paint: PaintRef<'a>,
@@ -87,7 +172,7 @@ pub struct VelloCpuScenePainter {
     /// snapshot, and put the stack back. See `paint_filtered_backdrop`.
     layers: Vec<OpenLayer>,
     #[cfg(feature = "filters")]
-    backdrop_renders: usize,
+    backdrops: BackdropSnapshots,
 }
 
 impl VelloCpuScenePainter {
@@ -103,7 +188,7 @@ impl VelloCpuScenePainter {
             image_cache: None,
             layers: Vec::new(),
             #[cfg(feature = "filters")]
-            backdrop_renders: 0,
+            backdrops: BackdropSnapshots::default(),
         }
     }
 
@@ -127,9 +212,7 @@ impl VelloCpuScenePainter {
         self.render_ctx.reset();
         self.layers.clear();
         #[cfg(feature = "filters")]
-        {
-            self.backdrop_renders = 0;
-        }
+        self.backdrops.reset();
     }
 
     /// Start a fresh scene at the requested dimensions.
@@ -138,7 +221,8 @@ impl VelloCpuScenePainter {
         self.layers.clear();
         #[cfg(feature = "filters")]
         {
-            self.backdrop_renders = 0;
+            self.backdrops.reset();
+            self.backdrops.keep_scratch_for(width, height);
         }
     }
 
@@ -180,95 +264,213 @@ impl VelloCpuScenePainter {
         pixmap
     }
 
-    /// Draw the scene so far back over itself, filtered, inside `clip`.
-    ///
-    /// This is `backdrop-filter`. A layer filter runs over the layer's *own*
-    /// content, so it can never express "blur what is behind me": the input
-    /// for that is `FilterSource::BackgroundImage`, which vello declares and
-    /// implements nowhere. Rather than wait for it, take the backdrop the only
-    /// way it is actually available: render what has been drawn up to this
-    /// point, then draw that image back through a filtered layer clipped to the
-    /// same shape. The element's own content is then drawn on top by the
-    /// ordinary layer the caller pushes next.
-    ///
-    /// `render_to_pixmap` takes `&self`, which is what makes this possible
-    /// mid-scene: the context is snapshotted, not consumed, and keeps
-    /// accumulating afterwards.
-    ///
-    /// It costs a full render of the frame per backdrop-filtered layer, so it
-    /// is priced for a handful of glass panels and not for a page of them.
-    /// Additional backdrop effects are skipped after eight snapshots in a frame.
+    /// Find the part of the backdrop sampled by the filter under the clip.
+    /// Keep the full source when the filter can sample across the frame or
+    /// when the enclosing filter changes the coordinate space of the clip.
+    #[cfg(feature = "filters")]
+    fn backdrop_region(
+        &self,
+        filter: &vello_common::filter_effects::Filter,
+        transform: Affine,
+        clip: &BezPath,
+        frame: RectU16,
+    ) -> Option<RectU16> {
+        let [a, b, c, d, e, f] = transform.as_coeffs();
+        if ![a, b, c, d, e, f].into_iter().all(f64::is_finite) {
+            return None;
+        }
+        let blur_scale = || {
+            let (sx, sy) = extract_scales(&transform);
+            (sx + sy) / 2.0
+        };
+        let device_offset = |dx: f32, dy: f32| {
+            let (dx, dy) = (f64::from(dx), f64::from(dy));
+            ((a * dx + c * dy) as f32, (b * dx + d * dy) as f32)
+        };
+        let (radius, dx, dy) = match filter.graph.primitives[0] {
+            FilterPrimitive::GaussianBlur {
+                std_deviation,
+                edge_mode,
+            } => {
+                let sigma = std_deviation * blur_scale();
+                if !(sigma * sigma).is_finite() {
+                    return None;
+                }
+                if edge_mode == EdgeMode::Wrap {
+                    return Some(frame);
+                }
+                let (levels, _, kernel_size) = plan_decimated_blur(sigma);
+                let Some(scale) = 1_u32.checked_shl(levels as u32) else {
+                    return Some(frame);
+                };
+                // The final convolution uses the reduced grid. Each reduction
+                // and reconstruction also samples neighbors at its own scale.
+                let radius = (f64::from(kernel_size / 2) + 4.0) * f64::from(scale);
+                (radius, 0.0, 0.0)
+            }
+            FilterPrimitive::Offset { dx, dy } => {
+                let (dx, dy) = device_offset(dx, dy);
+                if !dx.is_finite() || !dy.is_finite() {
+                    return None;
+                }
+                (0.0, f64::from(dx.round()), f64::from(dy.round()))
+            }
+            FilterPrimitive::DropShadow {
+                dx,
+                dy,
+                std_deviation,
+                ..
+            } => {
+                let sigma = std_deviation * blur_scale();
+                let (dx, dy) = device_offset(dx, dy);
+                return ((sigma * sigma).is_finite() && dx.is_finite() && dy.is_finite())
+                    .then_some(frame);
+            }
+            FilterPrimitive::Flood { .. } => return Some(frame),
+            // The pinned CPU backend cannot prepare the other primitives.
+            _ => return None,
+        };
+        if self.layers.iter().any(|layer| layer.filter.is_some()) {
+            return Some(frame);
+        }
+
+        // Use the same pre-shift transform and padded viewport as push_layer.
+        // Existing clip paths can only narrow the coverage.
+        let padding = FilterData::new(filter.clone(), transform).source_padding;
+        let width = frame
+            .width()
+            .saturating_add(padding.left)
+            .saturating_add(padding.right);
+        let height = frame
+            .height()
+            .saturating_add(padding.top)
+            .saturating_add(padding.bottom);
+        if width > u16::MAX - Tile::WIDTH || height > u16::MAX - Tile::HEIGHT {
+            return Some(frame);
+        }
+        let mut generator =
+            StripGenerator::new(width, height, self.render_ctx.render_settings().level);
+        let mut storage = StripStorage::default();
+        generator.generate_filled_path(
+            clip,
+            *self.render_ctx.fill_rule(),
+            transform,
+            None,
+            &mut storage,
+            None,
+        );
+        let bounds = strip_bbox(&storage.strips)?.intersect(frame);
+        if bounds.is_empty() {
+            return None;
+        }
+        let output = Rect::new(
+            f64::from(bounds.x0),
+            f64::from(bounds.y0),
+            f64::from(bounds.x1),
+            f64::from(bounds.y1),
+        );
+        let needed = output
+            .union(output - kurbo::Vec2::new(dx, dy))
+            .inflate(radius, radius);
+        if needed.x0 <= 0.0
+            || needed.y0 <= 0.0
+            || needed.x1 >= f64::from(frame.x1)
+            || needed.y1 >= f64::from(frame.y1)
+        {
+            return Some(frame);
+        }
+        Some(RectU16::new(
+            needed.x0 as u16,
+            needed.y0 as u16,
+            needed.x1 as u16,
+            needed.y1 as u16,
+        ))
+    }
+
+    /// Snapshot the composited prefix before opening the element's own layer.
     #[cfg(feature = "filters")]
     fn paint_filtered_backdrop(
         &mut self,
         backdrop_filter: Option<Arc<Filter>>,
         transform: Affine,
-        clip: &impl Shape,
+        clip: &BezPath,
     ) {
-        let Some(backdrop_filter) = backdrop_filter else {
-            return;
-        };
-        // Same restriction as the layer filter path above: vello_cpu declines
-        // to apply filters while multithreaded.
-        if cfg!(feature = "multithreading") {
+        if cfg!(feature = "multithreading") || self.backdrops.renders >= MAX_BACKDROP_RENDERS {
             return;
         }
-        if self.backdrop_renders >= MAX_BACKDROP_RENDERS {
-            return;
-        }
-        let Some(filter) = crate::filters::convert_filter(backdrop_filter) else {
+        let Some(filter) = backdrop_filter.and_then(crate::filters::convert_filter) else {
             return;
         };
         let (width, height) = (self.render_ctx.width(), self.render_ctx.height());
         if width == 0 || height == 0 {
             return;
         }
-        self.backdrop_renders += 1;
+        let frame_pixels = usize::from(width) * usize::from(height);
+        // A full snapshot or the capture target must fit before planning a crop.
+        if frame_pixels > MAX_BACKDROP_PIXELS - self.backdrops.retained_pixels {
+            return;
+        }
+        let frame = RectU16::new(0, 0, width, height);
+        let Some(mut region) = self.backdrop_region(&filter, transform, clip, frame) else {
+            return;
+        };
+        self.backdrops.keep_scratch_for(width, height);
+        let backdrop = self.backdrops.allocate(region, frame).or_else(|| {
+            if region == frame {
+                return None;
+            }
+            region = frame;
+            self.backdrops.allocate(frame, frame)
+        });
+        let Some(mut backdrop) = backdrop else {
+            return;
+        };
 
-        // `render_to_pixmap` asserts `!wide.has_layers()`, so the snapshot has
-        // to be taken at depth zero. Blitz-style painters reach `push_layer`
-        // several frames deep, so on a real page that depth is never zero: this
-        // used to abort the process with "some layers haven't been popped yet",
-        // and then, once that was caught, to decline every backdrop it was
-        // asked for. Neither is an answer.
-        //
-        // Closing the stack and reopening it is the answer, and it is also the
-        // *right* backdrop: what a filtered element sits over is the frame as
-        // composited so far, which is exactly what closing every layer
-        // produces. `anyrender_vello` reaches the same place by cutting the
-        // frame into segments; it has to, because a GPU render consumes the
-        // scene. Here the context is snapshotted rather than consumed, so the
-        // round trip is the whole mechanism.
-        //
-        // The one thing it costs: a layer carrying alpha or a blend mode is
-        // composited twice, once for the content before this point and once for
-        // the content after, and those two differ from one composite of both
-        // wherever they overlap. Clips, which is nearly all of what a page
-        // pushes, are exact. `anyrender_vello` makes the same trade for the
-        // same reason.
+        // Vello requires a closed stack for rendering. Closing and reopening
+        // keeps ancestor clips and the existing split of opacity/blend layers.
         self.unwind();
-        let mut backdrop = Pixmap::new(width, height);
-        self.render_ctx.render(&mut backdrop, &mut self.resources);
+        if region == frame {
+            self.render_ctx.render(&mut backdrop, &mut self.resources);
+        } else {
+            // Vello's rasterizer offset positions the scene in the destination;
+            // it does not select a source rectangle. Render in Replace mode
+            // into one reusable target and retain only the rows we will sample.
+            let scratch = self.backdrops.scratch.as_mut().unwrap();
+            self.render_ctx.render(&mut *scratch, &mut self.resources);
+            let stride = usize::from(width);
+            let x = usize::from(region.x0);
+            let y = usize::from(region.y0);
+            let cols = usize::from(region.width());
+            for (row, dst) in backdrop.data_mut().chunks_exact_mut(cols).enumerate() {
+                let start = (y + row) * stride + x;
+                dst.copy_from_slice(&scratch.data()[start..start + cols]);
+            }
+        }
         self.rewind();
 
-        let canvas = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+        let paint = self.render_ctx.paint().clone();
+        let paint_transform = *self.render_ctx.paint_transform();
         self.render_ctx.set_transform(transform);
-        self.render_ctx.push_layer(
-            Some(&clip.into_path(DEFAULT_TOLERANCE)),
-            None,
-            None,
-            None,
-            Some(filter),
-        );
-        // The snapshot is in device pixels, so it is drawn untransformed
-        // whatever transform the layer itself carries.
+        self.render_ctx
+            .push_layer(Some(clip), None, None, None, Some(filter));
         self.render_ctx.set_transform(Affine::IDENTITY);
+        // The captured pixels are already in device space. The preceding
+        // brush's transform belongs only to that brush.
+        self.render_ctx.set_paint_transform(Affine::translate((
+            f64::from(region.x0),
+            f64::from(region.y0),
+        )));
         self.render_ctx.set_paint(PaintType::Image(ImageBrush {
             image: ImageSource::Pixmap(Arc::new(backdrop)),
             sampler: peniko::ImageSampler::default(),
         }));
-        self.render_ctx.fill_rect(&canvas);
+        // Keep the original fill geometry so Vello uses the same filter-layer
+        // bounds and downsampling grid. The clip limits which pixels are used.
+        self.render_ctx
+            .fill_rect(&Rect::new(0.0, 0.0, f64::from(width), f64::from(height)));
         self.render_ctx.pop_layer();
+        self.render_ctx.set_paint_transform(paint_transform);
+        self.render_ctx.set_paint(paint);
     }
 }
 
@@ -297,14 +499,15 @@ impl PaintScene for VelloCpuScenePainter {
         #[cfg(not(feature = "filters"))]
         let _ = filter;
 
+        let clip = clip.into_path(DEFAULT_TOLERANCE);
         #[cfg(feature = "filters")]
-        self.paint_filtered_backdrop(backdrop_filter, transform, clip);
+        self.paint_filtered_backdrop(backdrop_filter, transform, &clip);
         #[cfg(not(feature = "filters"))]
         let _ = backdrop_filter;
 
         let entry = OpenLayer {
             transform,
-            clip: Some(clip.into_path(DEFAULT_TOLERANCE)),
+            clip: Some(clip),
             blend: Some(blend.into()),
             alpha: Some(alpha),
             #[cfg(feature = "filters")]
@@ -446,5 +649,84 @@ impl PaintScene for VelloCpuScenePainter {
         // method is the outer-shadow path, so `false` is the existing behaviour.
         self.render_ctx
             .fill_blurred_rounded_rect(&rect, radius as f32, std_dev as f32, false);
+    }
+}
+
+#[cfg(all(test, feature = "filters", not(feature = "multithreading")))]
+mod tests {
+    use super::*;
+    use anyrender::filters::{EdgeMode, FilterEffect};
+    use peniko::Mix;
+
+    #[test]
+    fn interior_backdrop_matches_full_capture_after_transformed_brush() {
+        fn draw(edge_mode: EdgeMode, brush_transform: Option<Affine>) -> VelloCpuScenePainter {
+            let mut scene = VelloCpuScenePainter::new(200, 100);
+            scene.push_clip_layer(Affine::IDENTITY, &Rect::new(0.0, 0.0, 200.0, 100.0));
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::BLACK,
+                None,
+                &Rect::new(0.0, 0.0, 100.0, 100.0),
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::WHITE,
+                brush_transform,
+                &Rect::new(100.0, 0.0, 200.0, 100.0),
+            );
+            scene.push_layer(
+                Mix::Normal,
+                1.0,
+                Affine::translate((72.0, 32.0)),
+                &Rect::new(0.0, 0.0, 56.0, 36.0),
+                None,
+                Some(Arc::new(Filter::single({
+                    let mut effect = FilterEffect::blur(3.0);
+                    if let FilterEffect::GaussianBlur(ref mut blur) = effect {
+                        blur.edge_mode = edge_mode;
+                    }
+                    effect
+                }))),
+            );
+            scene.pop_layer();
+            scene.pop_layer();
+            scene
+        }
+
+        let cropped = draw(EdgeMode::None, Some(Affine::translate((40.0, -12.0))));
+        // Wrap requires a full capture. Neither blur reaches the frame edge.
+        let full = draw(EdgeMode::Wrap, None);
+        assert_eq!(cropped.backdrops.renders, 1);
+        assert!(cropped.backdrops.scratch.is_some());
+        assert!(cropped.backdrops.retained_pixels < 200 * 100);
+        assert_eq!(full.backdrops.retained_pixels, 200 * 100);
+
+        let cropped = cropped.finish();
+        let full = full.finish();
+        assert!(cropped.sample(98, 50).r > 0);
+        assert!(cropped.sample(101, 50).r < 255);
+        assert_eq!(cropped.data(), full.data());
+    }
+
+    #[test]
+    fn backdrop_budget_counts_scratch_and_reclaims_it_for_full_capture() {
+        let frame = RectU16::new(0, 0, 8, 8);
+        let crop = RectU16::new(2, 2, 4, 4);
+        let mut backdrops = BackdropSnapshots {
+            retained_pixels: MAX_BACKDROP_PIXELS - 68,
+            ..BackdropSnapshots::default()
+        };
+
+        assert!(backdrops.allocate(crop, frame).is_some());
+        assert!(backdrops.allocate(crop, frame).is_none());
+        assert_eq!(backdrops.renders, 1);
+        assert!(backdrops.allocate(frame, frame).is_some());
+        assert!(backdrops.scratch.is_none());
+        assert_eq!(backdrops.retained_pixels, MAX_BACKDROP_PIXELS);
+        assert!(backdrops.allocate(frame, frame).is_none());
+        assert_eq!(backdrops.renders, 2);
     }
 }
