@@ -36,6 +36,7 @@ use zip::{ZipArchive, ZipWriter};
 
 use anyrender::recording::{FillCommand, GlyphRunCommand, RenderCommand, Scene, StrokeCommand};
 
+mod bounded_woff2;
 mod font_writer;
 mod json_formatter;
 
@@ -485,23 +486,14 @@ fn convert_to_rgba(image: &ImageData) -> Result<Blob<u8>, ArchiveError> {
 // Decode fonts with independent limits for the encoded blob, each reconstructed font,
 // and the cumulative bytes retained by the resulting scene.
 fn decode_fonts(fonts: &[Blob<u8>]) -> Result<Vec<FontData>, ArchiveError> {
-    decode_fonts_with_limits(
-        fonts,
-        MAX_FONT_BYTES,
-        MAX_RETAINED_FONT_BYTES,
-        wuff::decompress_woff2,
-    )
+    decode_fonts_with_limits(fonts, MAX_FONT_BYTES, MAX_RETAINED_FONT_BYTES)
 }
 
-fn decode_fonts_with_limits<F>(
+fn decode_fonts_with_limits(
     fonts: &[Blob<u8>],
     per_font_limit: usize,
     retained_limit: usize,
-    mut decode_woff2: F,
-) -> Result<Vec<FontData>, ArchiveError>
-where
-    F: FnMut(&[u8]) -> Result<Vec<u8>, wuff::WuffErr>,
-{
+) -> Result<Vec<FontData>, ArchiveError> {
     let mut retained_bytes = 0usize;
     let mut fonts_ttf = Vec::new();
 
@@ -514,18 +506,8 @@ where
         }
 
         if data.starts_with(b"wOF2") {
-            // totalSfntSize sits at header bytes 16..20. Check it before the
-            // decoder allocates its output.
-            let declared = data
-                .get(16..20)
-                .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
-                .map(u32::from_be_bytes)
-                .ok_or_else(|| {
-                    ArchiveError::FontProcessing("WOFF2 header is truncated".to_string())
-                })?;
-            let declared = usize::try_from(declared).unwrap_or(usize::MAX);
-            ensure_font_budget(declared, per_font_limit, retained_bytes, retained_limit)?;
-            let decoded = decode_woff2(data)
+            let output_limit = per_font_limit.min(retained_limit - retained_bytes);
+            let decoded = bounded_woff2::decompress_woff2(data, output_limit)
                 .map_err(|e| ArchiveError::FontProcessing(format!("WOFF2 decoding failed: {e}")))?;
             ensure_font_budget(
                 decoded.len(),
@@ -896,45 +878,51 @@ mod font_budget_tests {
     }
 
     #[test]
+    fn raw_font_limits_accept_inclusive_per_font_and_total_boundaries() {
+        let fonts = [raw_font(b"1234"), raw_font(b"5678")];
+        let decoded = decode_fonts_with_limits(&fonts, 4, 8).unwrap();
+        assert_eq!(decoded[0].data.data(), b"1234");
+        assert_eq!(decoded[1].data.data(), b"5678");
+    }
+
+    #[test]
     fn raw_font_limits_reject_per_font_and_cumulative_overflow() {
         let per_font_over = [raw_font(b"12345")];
         assert!(matches!(
-            decode_fonts_with_limits(&per_font_over, 4, 8, |_| unreachable!()),
+            decode_fonts_with_limits(&per_font_over, 4, 8),
             Err(ArchiveError::FontProcessing(_))
         ));
 
         let total_over = [raw_font(b"1234"), raw_font(b"56789")];
         assert!(matches!(
-            decode_fonts_with_limits(&total_over, 5, 8, |_| unreachable!()),
+            decode_fonts_with_limits(&total_over, 5, 8),
             Err(ArchiveError::FontProcessing(_))
         ));
     }
 
-    fn woff2_header(total_sfnt_size: u32) -> Blob<u8> {
-        let mut data = b"wOF2".to_vec();
-        data.resize(16, 0);
-        data.extend_from_slice(&total_sfnt_size.to_be_bytes());
-        Blob::from(data)
-    }
-
     #[test]
-    fn woff2_declared_size_is_rejected_before_decoding() {
-        let encoded = [woff2_header(33)];
-        let decoded = decode_fonts_with_limits(&encoded, 32, 32, |_| unreachable!());
-        assert!(matches!(decoded, Err(ArchiveError::FontProcessing(_))));
+    fn woff2_uses_the_remaining_retained_budget() {
+        let font = include_bytes!("../../../assets/fonts/roboto/Roboto.ttf");
+        let encoded =
+            ttf2woff2::encode_no_transform(font, ttf2woff2::BrotliQuality::default()).unwrap();
+        let decoded_len = bounded_woff2::decompress_woff2(&encoded, MAX_FONT_BYTES)
+            .unwrap()
+            .len();
+        let fonts = [raw_font(b"1234"), Blob::from(encoded)];
+
+        let decoded = decode_fonts_with_limits(&fonts, MAX_FONT_BYTES, decoded_len + 4).unwrap();
+        assert_eq!(decoded[1].data.data().len(), decoded_len);
+        let error = decode_fonts_with_limits(&fonts, MAX_FONT_BYTES, decoded_len + 3);
+        assert!(matches!(
+            error,
+            Err(ArchiveError::FontProcessing(message)) if message.contains("byte limit")
+        ));
     }
 
     #[test]
     fn woff2_truncated_header_is_rejected_before_decoding() {
         let encoded = [raw_font(b"wOF2x")];
-        let decoded = decode_fonts_with_limits(&encoded, 32, 32, |_| unreachable!());
-        assert!(matches!(decoded, Err(ArchiveError::FontProcessing(_))));
-    }
-
-    #[test]
-    fn woff2_actual_output_is_charged_before_retention() {
-        let encoded = [woff2_header(8)];
-        let decoded = decode_fonts_with_limits(&encoded, 32, 32, |_| Ok(vec![0; 33]));
+        let decoded = decode_fonts_with_limits(&encoded, 8, 8);
         assert!(matches!(decoded, Err(ArchiveError::FontProcessing(_))));
     }
 }

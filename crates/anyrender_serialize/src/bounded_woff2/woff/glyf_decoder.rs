@@ -1,0 +1,556 @@
+use std::{vec, vec::Vec};
+
+use bytes::Buf;
+
+use crate::bounded_woff2::{
+    Point, compute_checksum,
+    error::{WuffErr, bail_if, bail_with_msg_if, u32_will_overflow, usize_will_overflow},
+    output::Output,
+    variable_length::BufVariableExt as _,
+};
+
+// simple glyph flags
+const GLYF_ON_CURVE: u8 = 1 << 0;
+const GLYF_X_SHORT: u8 = 1 << 1;
+const GLYF_Y_SHORT: u8 = 1 << 2;
+const GLYF_REPEAT: u8 = 1 << 3;
+const GLYF_THIS_X_IS_SAME: u8 = 1 << 4;
+const GLYF_THIS_Y_IS_SAME: u8 = 1 << 5;
+const OVERLAP_SIMPLE: u8 = 1 << 6;
+
+const NUM_SUB_STREAMS: usize = 7;
+const FLAG_OVERLAP_SIMPLE_BITMAP: u16 = 1 << 0;
+
+const FLAG_ARG_1_AND_2_ARE_WORDS: u16 = 1 << 0;
+const FLAG_WE_HAVE_A_SCALE: u16 = 1 << 3;
+const FLAG_MORE_COMPONENTS: u16 = 1 << 5;
+const FLAG_WE_HAVE_AN_X_AND_Y_SCALE: u16 = 1 << 6;
+const FLAG_WE_HAVE_A_TWO_BY_TWO: u16 = 1 << 7;
+const FLAG_WE_HAVE_INSTRUCTIONS: u16 = 1 << 8;
+
+pub struct GlyfAndLocaData {
+    /// The number of glyphs in the glyf table
+    pub num_glyphs: u16,
+    /// The x_min of the bounding box of each glyph. Used to reconstruct hmtx table
+    pub x_mins: Vec<i16>,
+    /// Checksum for "glyf" table
+    pub glyf_checksum: u32,
+    pub loca_offset: usize,
+    pub loca_length: usize,
+    /// Checksum for "loca" table
+    pub loca_checksum: u32,
+}
+
+/// Decode a WOFF2 transformed glyf table
+///
+/// <https://www.w3.org/TR/WOFF2/#glyf_table_format>
+pub(in crate::bounded_woff2) fn tranform_glyf_table(
+    data: &[u8],
+    out: &mut Output,
+) -> Result<GlyfAndLocaData, WuffErr> {
+    GlyfDecoder::new(data)?.transform(out)
+}
+
+pub struct GlyfDecoder<'a> {
+    // State
+    n_contour_stream: &'a [u8],
+    n_points_stream: &'a [u8],
+    flag_stream: &'a [u8],
+    glyph_stream: &'a [u8],
+    composite_stream: &'a [u8],
+    bbox_bitmap: &'a [u8],
+    bbox_stream: &'a [u8],
+    instruction_stream: &'a [u8],
+    overlap_bitmap: Option<&'a [u8]>,
+
+    // Output data
+    num_glyphs: u16,
+    index_format: u16,
+}
+
+impl GlyfDecoder<'_> {
+    pub fn new<'a>(data: &'a [u8]) -> Result<GlyfDecoder<'a>, WuffErr> {
+        let mut input = data;
+        let _: u16 = input.try_get_u16()?; // first 2 bytes are reserved
+        let flags: u16 = input.try_get_u16()?;
+        let has_overlap_bitmap: bool = (flags & FLAG_OVERLAP_SIMPLE_BITMAP) != 0;
+        let num_glyphs = input.try_get_u16()?;
+        let index_format = input.try_get_u16()?;
+        bail_if!(index_format > 1);
+
+        let mut offset: usize = (2 + NUM_SUB_STREAMS) * 4;
+        bail_if!(offset > data.len());
+
+        // Invariant from here on: data_size >= offset
+        let mut read_stream = || {
+            let substream_size: usize = input.try_get_u32()? as usize;
+            bail_if!(substream_size > data.len() - offset);
+            let substream_range = offset..(offset + substream_size);
+            offset += substream_size;
+
+            Ok(&data[substream_range])
+        };
+
+        let n_contour_stream = read_stream()?;
+        bail_if!(n_contour_stream.len() < 2 * usize::from(num_glyphs));
+        let n_points_stream = read_stream()?;
+        let flag_stream = read_stream()?;
+        let glyph_stream = read_stream()?;
+        let composite_stream = read_stream()?;
+        let unsplit_bbox_stream = read_stream()?;
+        let instruction_stream = read_stream()?;
+
+        // Safe because num_glyphs is bounded
+        let bitmap_length: usize = ((num_glyphs as usize + 31) >> 5) << 2;
+        bail_if!(bitmap_length > unsplit_bbox_stream.len());
+        let (bbox_bitmap, bbox_stream) = unsplit_bbox_stream.split_at(bitmap_length);
+
+        let mut overlap_bitmap: Option<&[u8]> = None;
+        if has_overlap_bitmap {
+            let overlap_bitmap_length = (num_glyphs as usize + 7) >> 3;
+            bail_if!(overlap_bitmap_length > data.len() - offset);
+            overlap_bitmap = Some(&data[offset..(offset + (overlap_bitmap_length))]);
+        }
+
+        Ok(GlyfDecoder {
+            n_contour_stream,
+            n_points_stream,
+            flag_stream,
+            glyph_stream,
+            composite_stream,
+            bbox_bitmap,
+            bbox_stream,
+            instruction_stream,
+            overlap_bitmap,
+            num_glyphs,
+            index_format,
+        })
+    }
+
+    fn transform(mut self, out: &mut Output) -> Result<GlyfAndLocaData, WuffErr> {
+        let count = usize::from(self.num_glyphs);
+        let short_offsets = self.index_format == 0;
+        let loca_length = (count + 1) * if short_offsets { 2 } else { 4 };
+        let padded_loca_length = (loca_length + 3) & !3;
+        if padded_loca_length > out.remaining() {
+            return Err(WuffErr::OutputLimit);
+        }
+        let glyf_start = out.len();
+        let mut loca_values = Vec::with_capacity(count + 1);
+        let mut x_mins = vec![0; count];
+
+        out.with_reserved(padded_loca_length, |out| {
+            for (i, x_min) in x_mins.iter_mut().enumerate() {
+                let glyph_start = out.len();
+                loca_values.push((glyph_start - glyf_start) as u32);
+                let n_contours = self.n_contour_stream.try_get_u16()?;
+                let glyph_has_bbox = (self.bbox_bitmap[i >> 3] & (0x80 >> (i & 7))) != 0;
+
+                if n_contours == 0xffff {
+                    bail_if!(!glyph_has_bbox);
+                    self.parse_composite_glyph(out)?;
+                } else if n_contours > 0 {
+                    let has_overlap_bit = self
+                        .overlap_bitmap
+                        .is_some_and(|bitmap| (bitmap[i >> 3] & (0x80 >> (i & 7))) != 0);
+                    self.parse_simple_glyph(n_contours, glyph_has_bbox, has_overlap_bit, out)?;
+                } else {
+                    bail_if!(glyph_has_bbox);
+                }
+
+                if n_contours > 0 {
+                    *x_min = i16::from_be_bytes(
+                        out.as_slice()[glyph_start + 2..glyph_start + 4]
+                            .try_into()
+                            .unwrap(),
+                    );
+                }
+                out.pad_to_four()?;
+            }
+            Ok(())
+        })?;
+
+        let loca_offset = out.len();
+        let glyf_checksum = compute_checksum(&out.as_slice()[glyf_start..loca_offset]);
+        loca_values.push((loca_offset - glyf_start) as u32);
+        for offset in loca_values {
+            if short_offsets {
+                out.put_u16((offset >> 1) as u16)?;
+            } else {
+                out.put_u32(offset)?;
+            }
+        }
+        let loca_checksum = compute_checksum(&out.as_slice()[loca_offset..]);
+        out.pad_to_four()?;
+
+        Ok(GlyfAndLocaData {
+            num_glyphs: self.num_glyphs,
+            x_mins,
+            loca_offset,
+            loca_length,
+            glyf_checksum,
+            loca_checksum,
+        })
+    }
+
+    fn parse_composite_glyph(&mut self, out: &mut Output) -> Result<(), WuffErr> {
+        // Create a new iterator over the composite stream when computing the size so that we
+        // we can "rewind" and copy the bytes counted here below.
+        let mut ro_composite_stream = self.composite_stream;
+        let (composite_size, have_instructions) =
+            compute_size_of_composite(&mut ro_composite_stream)?;
+
+        let instruction_size: u16 = if have_instructions {
+            self.glyph_stream.try_get_variable_255_u16()?
+        } else {
+            0
+        };
+
+        out.put_i16(-1)?;
+        out.copy_from(&mut self.bbox_stream, 8)?;
+        out.copy_from(&mut self.composite_stream, composite_size)?;
+        if have_instructions {
+            out.put_u16(instruction_size)?;
+            out.copy_from(&mut self.instruction_stream, usize::from(instruction_size))?;
+        }
+
+        Ok(())
+    }
+
+    fn parse_simple_glyph(
+        &mut self,
+        n_contours: u16,
+        glyph_has_bbox: bool,
+        has_overlap_bit: bool,
+        out: &mut Output,
+    ) -> Result<(), WuffErr> {
+        bail_if!(n_contours > i16::MAX as u16);
+        let n_contours = n_contours as usize;
+        bail_if!(n_contours > self.n_points_stream.len());
+
+        // simple glyph
+        let mut n_points_vec: Vec<u16> = Vec::with_capacity(n_contours);
+        let mut total_n_points: u32 = 0;
+        for _ in 0..n_contours {
+            let n_points_contour: u16 = self.n_points_stream.try_get_variable_255_u16()?;
+            n_points_vec.push(n_points_contour);
+            bail_if!(u32_will_overflow(total_n_points, n_points_contour as u32));
+            total_n_points += n_points_contour as u32;
+            bail_if!(total_n_points > 65_536);
+        }
+        let flag_size: usize = total_n_points as usize;
+        bail_if!(flag_size > self.flag_stream.len());
+
+        let flags_buf = self.flag_stream;
+        let triplet_buf = self.glyph_stream;
+
+        let mut triplet_bytes_consumed: usize = 0;
+
+        let mut points = Vec::with_capacity(total_n_points as usize);
+        triplet_bytes_consumed +=
+            decode_triplet(&flags_buf[0..flag_size], triplet_buf, &mut points)?;
+
+        self.flag_stream.advance(flag_size);
+        self.glyph_stream.advance(triplet_bytes_consumed); // FIXME: pass glyph_stream directly to decode_triplet instead?
+
+        let instruction_size: u16 = self.glyph_stream.try_get_variable_255_u16()?;
+
+        out.put_i16(n_contours as i16)?;
+        if glyph_has_bbox {
+            out.copy_from(&mut self.bbox_stream, 8)?;
+        } else {
+            write_bbox(points.as_slice(), out)?;
+        }
+
+        let mut end_point: i32 = -1;
+        for contour in n_points_vec {
+            end_point += i32::from(contour);
+            out.put_u16(end_point as u16)?;
+        }
+
+        out.put_u16(instruction_size)?;
+        out.copy_from(&mut self.instruction_stream, usize::from(instruction_size))?;
+        write_glyph_points(points.as_slice(), has_overlap_bit, out)?;
+
+        Ok(())
+    }
+}
+
+// This function stores just the point data. On entry, dst points to the
+// beginning of a simple glyph. Returns true on success.
+fn write_glyph_points(
+    points: &[Point],
+    has_overlap_bit: bool,
+    dst: &mut Output,
+) -> Result<(), WuffErr> {
+    // Write flags
+    let mut last_flag: u8 = u8::MAX; // not a valid flag so next flag will never be equal to it
+    let mut repeat_count: u8 = 0;
+    let mut last_x: i32 = 0;
+    let mut last_y: i32 = 0;
+    for (i, point) in points.iter().enumerate() {
+        // Compute flag value
+        let flag = {
+            let mut flag: u8 = 0;
+
+            if point.on_curve {
+                flag |= GLYF_ON_CURVE;
+            }
+            if has_overlap_bit && i == 0 {
+                flag |= OVERLAP_SIMPLE;
+            }
+
+            // Handle x
+            let dx: i32 = point.x - last_x;
+            if dx == 0 {
+                flag |= GLYF_THIS_X_IS_SAME;
+            } else if dx > -256 && dx < 256 {
+                flag |= GLYF_X_SHORT | (if dx > 0 { GLYF_THIS_X_IS_SAME } else { 0 });
+            } else {
+                // Do nothing
+            }
+
+            // Handle y
+            let dy: i32 = point.y - last_y;
+            if dy == 0 {
+                flag |= GLYF_THIS_Y_IS_SAME;
+            } else if dy > -256 && dy < 256 {
+                flag |= GLYF_Y_SHORT | (if dy > 0 { GLYF_THIS_Y_IS_SAME } else { 0 });
+            } else {
+                // Do nothing
+            }
+
+            flag
+        };
+
+        // Compare flag value with previous value and write previous value if appropriate.
+        //
+        // To keep writes to the output buffer strictly append-only we don't write flags immediately.
+        // Instead, we keep track of the "last_flag" along with an associated "repeat_count" until we
+        // know that this flag will not be repeated.
+
+        // If the current flag is the same as the previous one and we have not yet reached the repeat count
+        // limit (limit is 255 so it fits in one byte), then we increment the repeat count.
+        if flag == last_flag && repeat_count < 255 {
+            repeat_count += 1;
+        }
+        // Else if either:
+        //   - The current flag is not the same as the previous one.
+        //   - We have hit the repeat count limit
+        else {
+            // If the previous flag has a repeat count associated with it then
+            // set the GLYF_REPEAT flag on that flag and write 2 bytes:
+            //
+            //   1. The previous flag
+            //   2. The repeat count
+            //
+            // Note: it is important that we delay setting the GLYF_REPEAT until this point
+            // otherwise the "if flag == last_flag" will fail to detect repeats.
+            if last_flag != u8::MAX {
+                if repeat_count > 0 {
+                    dst.put_u8(last_flag | GLYF_REPEAT)?;
+                    dst.put_u8(repeat_count)?;
+                }
+                // If the repeat count is 0 then just write the previous flag
+                else {
+                    dst.put_u8(last_flag)?;
+                }
+            }
+
+            // Reset the repeat count to 0
+            repeat_count = 0;
+        }
+
+        // Store values from this iteration
+        last_x = point.x;
+        last_y = point.y;
+        last_flag = flag;
+    }
+
+    // Write final flag
+    if last_flag != u8::MAX {
+        if repeat_count > 0 {
+            dst.put_u8(last_flag | GLYF_REPEAT)?;
+            dst.put_u8(repeat_count)?;
+        } else {
+            dst.put_u8(last_flag)?;
+        };
+    }
+
+    // Write x coordinates
+    last_x = 0;
+    for point in points {
+        let dx: i32 = point.x - last_x;
+        if dx == 0 {
+            // do nothing
+        } else if dx > -256 && dx < 256 {
+            dst.put_u8(dx.unsigned_abs() as u8)?;
+        } else {
+            // will always fit for valid input, but overflow is harmless
+            dst.put_i16(dx as i16)?;
+        }
+        last_x += dx;
+    }
+
+    // Write y coordinates
+    last_y = 0;
+    for point in points {
+        let dy: i32 = point.y - last_y;
+        if dy == 0 {
+            // do nothing
+        } else if dy > -256 && dy < 256 {
+            dst.put_u8(dy.unsigned_abs() as u8)?;
+        } else {
+            dst.put_i16(dy as i16)?;
+        }
+        last_y += dy;
+    }
+
+    Ok(())
+}
+
+/// Compute the bounding box of the coordinates, and store into a glyf buffer.
+/// A precondition is that there are at least 10 bytes available.
+/// dst should point to the beginning of a 'glyf' record.
+fn write_bbox(points: &[Point], dst: &mut Output) -> Result<(), WuffErr> {
+    let mut x_min: i32 = 0;
+    let mut y_min: i32 = 0;
+    let mut x_max: i32 = 0;
+    let mut y_max: i32 = 0;
+
+    if !points.is_empty() {
+        x_min = points[0].x;
+        x_max = points[0].x;
+        y_min = points[0].y;
+        y_max = points[0].y;
+    }
+    for &Point { x, y, .. } in points.iter().skip(1) {
+        x_min = x.min(x_min);
+        x_max = x.max(x_max);
+        y_min = y.min(y_min);
+        y_max = y.max(y_max);
+    }
+
+    dst.put_i16(x_min as i16)?;
+    dst.put_i16(y_min as i16)?;
+    dst.put_i16(x_max as i16)?;
+    dst.put_i16(y_max as i16)
+}
+
+fn compute_size_of_composite(composite_stream: &mut impl Buf) -> Result<(usize, bool), WuffErr> {
+    let mut bytes_read: usize = 0;
+    let mut we_have_instructions: bool = false;
+    let mut flags: u16 = FLAG_MORE_COMPONENTS;
+    while flags & FLAG_MORE_COMPONENTS != 0 {
+        flags = composite_stream.try_get_u16()?;
+        we_have_instructions |= (flags & FLAG_WE_HAVE_INSTRUCTIONS) != 0;
+        let mut arg_size: usize = 2; // glyph index
+        if flags & FLAG_ARG_1_AND_2_ARE_WORDS != 0 {
+            arg_size += 4;
+        } else {
+            arg_size += 2;
+        }
+        if flags & FLAG_WE_HAVE_A_SCALE != 0 {
+            arg_size += 2;
+        } else if flags & FLAG_WE_HAVE_AN_X_AND_Y_SCALE != 0 {
+            arg_size += 4;
+        } else if flags & FLAG_WE_HAVE_A_TWO_BY_TWO != 0 {
+            arg_size += 8;
+        }
+        bail_if!(composite_stream.remaining() < arg_size);
+        composite_stream.advance(arg_size);
+
+        // 2 bytes for the flags + arg_size
+        bytes_read += 2 + arg_size
+    }
+
+    Ok((bytes_read, we_have_instructions))
+}
+
+fn decode_triplet(flags_in: &[u8], in_: &[u8], result: &mut Vec<Point>) -> Result<usize, WuffErr> {
+    #[inline(always)]
+    fn with_sign(flag: i32, baseval: i32) -> i32 {
+        // Precondition: 0 <= baseval < 65536 (to avoid integer overflow)
+        if (flag & 1) != 0 { baseval } else { -baseval }
+    }
+
+    #[inline(always)]
+    fn safe_add(a: i32, b: i32) -> Result<i32, WuffErr> {
+        bail_if!(((a > 0) && (b > i32::MAX - a)) || ((a < 0) && (b < i32::MIN - a)));
+        Ok(a + b)
+    }
+
+    let mut x: i32 = 0;
+    let mut y: i32 = 0;
+
+    bail_if!(flags_in.len() > in_.len());
+
+    let mut triplet_index: usize = 0;
+
+    for &flag in flags_in {
+        let on_curve: bool = (flag >> 7) == 0;
+        let flag = (flag & 0x7f) as i32;
+
+        let n_data_bytes: usize = if flag < 84 {
+            1
+        } else if flag < 120 {
+            2
+        } else if flag < 124 {
+            3
+        } else {
+            4
+        };
+
+        // Second condition was "triplet_index + n_data_bytes < triplet_index" in C. Clippy detected as checking for overflow
+        // in a way that doesn't work in Rust (because Rust panics rather than wraps in debug mode)
+        bail_if!(
+            usize_will_overflow(triplet_index, n_data_bytes)
+                || (triplet_index + n_data_bytes) > in_.len()
+        );
+
+        let dx: i32;
+        let dy: i32;
+        if flag < 10 {
+            dx = 0;
+            dy = with_sign(flag, ((flag & 14) << 7) + in_[triplet_index] as i32);
+        } else if flag < 20 {
+            dx = with_sign(flag, (((flag - 10) & 14) << 7) + in_[triplet_index] as i32);
+            dy = 0;
+        } else if flag < 84 {
+            let b0: i32 = flag - 20;
+            let b1: i32 = in_[triplet_index] as i32;
+            dx = with_sign(flag, 1 + (b0 & 0x30) + (b1 >> 4));
+            dy = with_sign(flag >> 1, 1 + ((b0 & 0x0c) << 2) + (b1 & 0x0f));
+        } else if flag < 120 {
+            let b0: i32 = flag - 84;
+            dx = with_sign(flag, 1 + ((b0 / 12) << 8) + in_[triplet_index] as i32);
+            dy = with_sign(
+                flag >> 1,
+                1 + (((b0 % 12) >> 2) << 8) + in_[triplet_index + 1] as i32,
+            );
+        } else if flag < 124 {
+            let b2: i32 = in_[triplet_index + 1] as i32;
+            dx = with_sign(flag, ((in_[triplet_index] as i32) << 4) + (b2 >> 4));
+            dy = with_sign(
+                flag >> 1,
+                ((b2 & 0x0f) << 8) + in_[triplet_index + 2] as i32,
+            );
+        } else {
+            dx = with_sign(
+                flag,
+                ((in_[triplet_index] as i32) << 8) + in_[triplet_index + 1] as i32,
+            );
+            dy = with_sign(
+                flag >> 1,
+                ((in_[triplet_index + 2] as i32) << 8) + in_[triplet_index + 3] as i32,
+            );
+        }
+        triplet_index += n_data_bytes;
+        x = safe_add(x, dx)?;
+        y = safe_add(y, dy)?;
+
+        result.push(Point { x, y, on_curve }); // CHECK: was *result++
+    }
+
+    Ok(triplet_index)
+}
