@@ -22,9 +22,58 @@ use crate::ImageCache;
 const DEFAULT_TOLERANCE: f64 = 0.1;
 #[cfg(feature = "filters")]
 const MAX_BACKDROP_RENDERS: usize = 8;
-/// Pixel storage for the reusable capture target and all snapshots in one scene.
+/// Combined pixel storage for backdrop captures and Vello's filter surfaces.
 #[cfg(feature = "filters")]
-const MAX_BACKDROP_PIXELS: usize = 128 * 1024 * 1024 / size_of::<PremulRgba8>();
+const MAX_EFFECT_PIXELS: usize = 128 * 1024 * 1024 / size_of::<PremulRgba8>();
+
+#[cfg(feature = "filters")]
+#[derive(Clone, Copy, Default)]
+struct FilterSurfaces {
+    layers: usize,
+    scratch_users: usize,
+    shadow: bool,
+    max_width: usize,
+    max_height: usize,
+}
+
+#[cfg(feature = "filters")]
+impl FilterSurfaces {
+    fn record(&mut self, data: &FilterData) -> Option<()> {
+        self.layers = self.layers.checked_add(1)?;
+        match data.filter.graph.primitives[0] {
+            FilterPrimitive::GaussianBlur { .. } => {
+                self.scratch_users = self.scratch_users.checked_add(1)?;
+            }
+            FilterPrimitive::DropShadow { .. } => {
+                self.scratch_users = self.scratch_users.checked_add(1)?;
+                self.shadow = true;
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn backdrop_limit(self) -> Option<usize> {
+        // Vello holds one pixmap per recorded filter, plus a reusable blur
+        // scratch pixmap and at most one shadow clone. With multiple users,
+        // scratch Vec growth can transiently hold the old allocation (smaller
+        // than the new request) and up to twice the largest requested size.
+        let scratch = match self.scratch_users {
+            0 => 0,
+            1 => 1,
+            _ => 3,
+        };
+        let surfaces = self
+            .layers
+            .checked_add(scratch)?
+            .checked_add(usize::from(self.shadow))?;
+        let pixels = self
+            .max_width
+            .checked_mul(self.max_height)?
+            .checked_mul(surfaces)?;
+        MAX_EFFECT_PIXELS.checked_sub(pixels)
+    }
+}
 
 #[cfg(feature = "filters")]
 #[derive(Default)]
@@ -51,46 +100,67 @@ impl BackdropSnapshots {
         }
     }
 
-    fn allocate(&mut self, region: RectU16, frame: RectU16) -> Option<Pixmap> {
+    fn fit(&mut self, limit: usize) -> Option<()> {
+        let remaining = limit.checked_sub(self.retained_pixels)?;
+        if self
+            .scratch
+            .as_ref()
+            .is_some_and(|scratch| scratch.capacity() > remaining)
+        {
+            self.scratch = None;
+        }
+        Some(())
+    }
+
+    fn allocate(&mut self, region: RectU16, frame: RectU16, limit: usize) -> Option<Pixmap> {
         let crop = region != frame;
-        let pixels = usize::from(region.width()) * usize::from(region.height());
-        let scratch_pixels = self.scratch.as_ref().map_or_else(
-            || {
-                if crop {
-                    usize::from(frame.width()) * usize::from(frame.height())
-                } else {
-                    0
-                }
-            },
-            |scratch| scratch.data().len(),
-        );
-        let retained_pixels = self.retained_pixels.checked_add(pixels)?;
-        if retained_pixels > MAX_BACKDROP_PIXELS {
+        let pixels = pixel_count(region.width(), region.height())?;
+        let scratch_pixels = match &self.scratch {
+            Some(scratch) => scratch.capacity(),
+            None if crop => pixel_count(frame.width(), frame.height())?,
+            None => 0,
+        };
+        let remaining = limit.checked_sub(self.retained_pixels)?;
+        let renders = self.renders.checked_add(1)?;
+        if pixels > remaining {
             return None;
         }
 
-        let snapshot = if retained_pixels.checked_add(scratch_pixels)? > MAX_BACKDROP_PIXELS {
-            if crop {
+        let snapshot = if pixels.checked_add(scratch_pixels)? > remaining {
+            // A full capture can take ownership of the frame-sized scratch.
+            if crop || scratch_pixels > remaining {
                 return None;
             }
-            // A full capture can take ownership of the frame-sized scratch.
             self.scratch.take()?
         } else {
             let snapshot = try_backdrop_pixmap(region.width(), region.height())?;
+            let remaining = remaining.checked_sub(snapshot.capacity())?;
+            if scratch_pixels > remaining {
+                return None;
+            }
             if crop && self.scratch.is_none() {
-                self.scratch = Some(try_backdrop_pixmap(frame.width(), frame.height())?);
+                let scratch = try_backdrop_pixmap(frame.width(), frame.height())?;
+                if scratch.capacity() > remaining {
+                    return None;
+                }
+                self.scratch = Some(scratch);
             }
             snapshot
         };
-        self.retained_pixels = retained_pixels;
-        self.renders += 1;
+        self.retained_pixels = self.retained_pixels.checked_add(snapshot.capacity())?;
+        self.renders = renders;
         Some(snapshot)
     }
 }
 
 #[cfg(feature = "filters")]
+fn pixel_count(width: u16, height: u16) -> Option<usize> {
+    usize::from(width).checked_mul(usize::from(height))
+}
+
+#[cfg(feature = "filters")]
 fn try_backdrop_pixmap(width: u16, height: u16) -> Option<Pixmap> {
-    let len = usize::from(width) * usize::from(height);
+    let len = pixel_count(width, height)?;
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(len).ok()?;
     pixels.resize(len, PremulRgba8::from_u32(0));
@@ -154,11 +224,12 @@ struct OpenLayer {
     blend: Option<BlendMode>,
     alpha: Option<f32>,
     #[cfg(feature = "filters")]
-    filter: Option<vello_common::filter_effects::Filter>,
+    filter: Option<FilterData>,
 }
 
 pub struct VelloCpuScenePainter {
-    pub render_ctx: vello_cpu::RenderContext,
+    // Raw Vello filter calls would bypass surface admission and layer tracking.
+    pub(crate) render_ctx: vello_cpu::RenderContext,
     pub resources: vello_cpu::Resources,
     image_cache: Option<Arc<Mutex<ImageCache>>>,
     /// The layers open on `render_ctx` right now, outermost first.
@@ -173,6 +244,8 @@ pub struct VelloCpuScenePainter {
     layers: Vec<OpenLayer>,
     #[cfg(feature = "filters")]
     backdrops: BackdropSnapshots,
+    #[cfg(feature = "filters")]
+    filter_surfaces: FilterSurfaces,
 }
 
 impl VelloCpuScenePainter {
@@ -189,6 +262,8 @@ impl VelloCpuScenePainter {
             layers: Vec::new(),
             #[cfg(feature = "filters")]
             backdrops: BackdropSnapshots::default(),
+            #[cfg(feature = "filters")]
+            filter_surfaces: FilterSurfaces::default(),
         }
     }
 
@@ -207,12 +282,23 @@ impl VelloCpuScenePainter {
         self.layers.len()
     }
 
+    /// Use anti-aliasing with `None`, or set a coverage threshold.
+    ///
+    /// With a threshold, pixels are fully painted only when their coverage
+    /// exceeds it.
+    pub fn set_aliasing_threshold(&mut self, threshold: Option<u8>) {
+        self.render_ctx.set_aliasing_threshold(threshold);
+    }
+
     /// Reset the recorded scene and all per-frame backdrop bookkeeping.
     pub fn reset(&mut self) {
         self.render_ctx.reset();
         self.layers.clear();
         #[cfg(feature = "filters")]
-        self.backdrops.reset();
+        {
+            self.backdrops.reset();
+            self.filter_surfaces = FilterSurfaces::default();
+        }
     }
 
     /// Start a fresh scene at the requested dimensions.
@@ -223,6 +309,7 @@ impl VelloCpuScenePainter {
         {
             self.backdrops.reset();
             self.backdrops.keep_scratch_for(width, height);
+            self.filter_surfaces = FilterSurfaces::default();
         }
     }
 
@@ -230,7 +317,7 @@ impl VelloCpuScenePainter {
     fn open(&mut self, layer: OpenLayer) {
         self.render_ctx.set_transform(layer.transform);
         #[cfg(feature = "filters")]
-        let filter = layer.filter.clone();
+        let filter = layer.filter.as_ref().map(|data| data.filter.clone());
         #[cfg(not(feature = "filters"))]
         let filter = None;
         self.render_ctx
@@ -387,6 +474,48 @@ impl VelloCpuScenePainter {
         ))
     }
 
+    /// Include the new layer and its potential contribution to every ancestor.
+    #[cfg(feature = "filters")]
+    fn plan_filter(&self, filter: &FilterData, reopening: bool) -> Option<FilterSurfaces> {
+        let mut surfaces = self.filter_surfaces;
+        let mut width = usize::from(self.render_ctx.width());
+        let mut height = usize::from(self.render_ctx.height());
+        let ancestors = self.layers.iter().filter_map(|layer| layer.filter.as_ref());
+        for data in ancestors.clone().chain(std::iter::once(filter)) {
+            // Each filter's source viewport includes the padding of every
+            // ancestor. When a child is popped, its output bbox can extend
+            // the ancestor's input bbox before the ancestor's own padding.
+            // Bound both by ignoring the left/top shifts when compositing.
+            let source = data.source_padding;
+            width = width.checked_add(
+                usize::from(source.left)
+                    + usize::from(source.right)
+                    + usize::from(data.filter_padding.right),
+            )?;
+            height = height.checked_add(
+                usize::from(source.top)
+                    + usize::from(source.bottom)
+                    + usize::from(data.filter_padding.bottom),
+            )?;
+        }
+        let width = width.checked_next_multiple_of(usize::from(Tile::WIDTH))?;
+        let height = height.checked_next_multiple_of(usize::from(Tile::HEIGHT))?;
+        if width > usize::from(u16::MAX) || height > usize::from(u16::MAX) {
+            return None;
+        }
+        surfaces.max_width = surfaces.max_width.max(width);
+        surfaces.max_height = surfaces.max_height.max(height);
+        surfaces.record(filter)?;
+        if reopening {
+            // Closing finalizes the old instances, and reopening records new
+            // ones in the same scene. Both sets are live at the final render.
+            for layer in ancestors {
+                surfaces.record(layer)?;
+            }
+        }
+        Some(surfaces)
+    }
+
     /// Snapshot the composited prefix before opening the element's own layer.
     #[cfg(feature = "filters")]
     fn paint_filtered_backdrop(
@@ -405,26 +534,39 @@ impl VelloCpuScenePainter {
         if width == 0 || height == 0 {
             return;
         }
-        let frame_pixels = usize::from(width) * usize::from(height);
-        // A full snapshot or the capture target must fit before planning a crop.
-        if frame_pixels > MAX_BACKDROP_PIXELS - self.backdrops.retained_pixels {
+        // Even a cropped capture needs one frame-sized target.
+        let Some(frame_pixels) = pixel_count(width, height) else {
+            return;
+        };
+        let Some(limit) = self.filter_surfaces.backdrop_limit() else {
+            return;
+        };
+        if frame_pixels > limit.saturating_sub(self.backdrops.retained_pixels) {
             return;
         }
         let frame = RectU16::new(0, 0, width, height);
         let Some(mut region) = self.backdrop_region(&filter, transform, clip, frame) else {
             return;
         };
+        let data = FilterData::new(filter, transform);
+        let Some(planned) = self.plan_filter(&data, true) else {
+            return;
+        };
+        let Some(limit) = planned.backdrop_limit() else {
+            return;
+        };
         self.backdrops.keep_scratch_for(width, height);
-        let backdrop = self.backdrops.allocate(region, frame).or_else(|| {
+        let backdrop = self.backdrops.allocate(region, frame, limit).or_else(|| {
             if region == frame {
                 return None;
             }
             region = frame;
-            self.backdrops.allocate(frame, frame)
+            self.backdrops.allocate(frame, frame, limit)
         });
         let Some(mut backdrop) = backdrop else {
             return;
         };
+        self.filter_surfaces = planned;
 
         // Vello requires a closed stack for rendering. Closing and reopening
         // keeps ancestor clips and the existing split of opacity/blend layers.
@@ -452,7 +594,7 @@ impl VelloCpuScenePainter {
         let paint_transform = *self.render_ctx.paint_transform();
         self.render_ctx.set_transform(transform);
         self.render_ctx
-            .push_layer(Some(clip), None, None, None, Some(filter));
+            .push_layer(Some(clip), None, None, None, Some(data.filter));
         self.render_ctx.set_transform(Affine::IDENTITY);
         // The captured pixels are already in device space. The preceding
         // brush's transform belongs only to that brush.
@@ -489,10 +631,19 @@ impl PaintScene for VelloCpuScenePainter {
         filter: Option<Arc<Filter>>,
         backdrop_filter: Option<Arc<Filter>>,
     ) {
+        // Reserve the content filter before considering a backdrop on the
+        // same push. An effect that cannot fit is omitted from the layer.
         #[cfg(feature = "filters")]
         let filter = filter
             .and_then(crate::filters::convert_filter)
-            .filter(|_| cfg!(not(feature = "multithreading")));
+            .filter(|_| cfg!(not(feature = "multithreading")))
+            .and_then(|filter| {
+                let data = FilterData::new(filter, transform);
+                let planned = self.plan_filter(&data, false)?;
+                self.backdrops.fit(planned.backdrop_limit()?)?;
+                self.filter_surfaces = planned;
+                Some(data)
+            });
 
         // Without the feature there is nothing to convert a filter into, and
         // `OpenLayer` does not carry one, so the argument is simply dropped.
@@ -716,17 +867,17 @@ mod tests {
         let frame = RectU16::new(0, 0, 8, 8);
         let crop = RectU16::new(2, 2, 4, 4);
         let mut backdrops = BackdropSnapshots {
-            retained_pixels: MAX_BACKDROP_PIXELS - 68,
+            retained_pixels: MAX_EFFECT_PIXELS - 68,
             ..BackdropSnapshots::default()
         };
 
-        assert!(backdrops.allocate(crop, frame).is_some());
-        assert!(backdrops.allocate(crop, frame).is_none());
+        assert!(backdrops.allocate(crop, frame, MAX_EFFECT_PIXELS).is_some());
+        assert!(backdrops.allocate(crop, frame, MAX_EFFECT_PIXELS).is_none());
         assert_eq!(backdrops.renders, 1);
-        assert!(backdrops.allocate(frame, frame).is_some());
+        assert!(backdrops.allocate(frame, frame, MAX_EFFECT_PIXELS).is_some());
         assert!(backdrops.scratch.is_none());
-        assert_eq!(backdrops.retained_pixels, MAX_BACKDROP_PIXELS);
-        assert!(backdrops.allocate(frame, frame).is_none());
+        assert_eq!(backdrops.retained_pixels, MAX_EFFECT_PIXELS);
+        assert!(backdrops.allocate(frame, frame, MAX_EFFECT_PIXELS).is_none());
         assert_eq!(backdrops.renders, 2);
     }
 }

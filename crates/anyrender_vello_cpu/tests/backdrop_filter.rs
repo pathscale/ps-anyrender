@@ -210,7 +210,7 @@ fn resize_restores_fresh_render_context_defaults() {
         let mut resized = VelloCpuImageRenderer::new(WIDTH, HEIGHT);
         let mut setup_buffer = vec![0; (WIDTH * HEIGHT * 4) as usize];
         resized.render(
-            |scene| scene.render_ctx.set_aliasing_threshold(Some(0)),
+            |scene| scene.set_aliasing_threshold(Some(0)),
             &mut setup_buffer,
         );
 
@@ -291,4 +291,187 @@ fn assert_backdrop_budget_recovers_after_resize_or_reset(resize: bool) {
 fn backdrop_budget_resets_between_frames() {
     assert_backdrop_budget_recovers_after_resize_or_reset(false);
     assert_backdrop_budget_recovers_after_resize_or_reset(true);
+}
+
+#[cfg(not(feature = "multithreading"))]
+mod effect_admission {
+    use anyrender::{ImageRenderer, filters::EdgeMode};
+    use kurbo::Vec2;
+    use ps_anyrender_vello_cpu::VelloCpuScenePainter;
+
+    use super::*;
+
+    fn wrap_blur() -> Arc<Filter> {
+        let mut effect = FilterEffect::blur(4.0);
+        if let FilterEffect::GaussianBlur(ref mut blur) = effect {
+            blur.edge_mode = EdgeMode::Wrap;
+        }
+        Arc::new(Filter::single(effect))
+    }
+
+    fn offset() -> Arc<Filter> {
+        Arc::new(Filter::single(FilterEffect::Offset(Vec2::new(8.0, 0.0))))
+    }
+
+    fn white_flood() -> Arc<Filter> {
+        Arc::new(Filter::single(FilterEffect::Flood(Color::WHITE)))
+    }
+
+    fn draw_offset(scene: &mut VelloCpuScenePainter, canvas: &Rect) {
+        scene.push_layer(
+            Mix::Normal,
+            1.0,
+            Affine::IDENTITY,
+            canvas,
+            Some(offset()),
+            None,
+        );
+        scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, canvas);
+    }
+
+    #[test]
+    fn cpu_effect_budget_renders_admitted_foreground_and_full_backdrop() {
+        let canvas = Rect::new(0.0, 0.0, f64::from(WIDTH), f64::from(HEIGHT));
+        let mut renderer = VelloCpuImageRenderer::new(WIDTH, HEIGHT);
+        let mut buffer = Vec::new();
+        renderer.render_to_vec(
+            |scene| {
+                scene.fill(Fill::NonZero, Affine::IDENTITY, Color::BLACK, None, &canvas);
+                draw_offset(scene, &Rect::new(92.0, 0.0, 192.0, f64::from(HEIGHT)));
+                scene.pop_layer();
+                scene.push_layer(
+                    Mix::Normal,
+                    1.0,
+                    Affine::IDENTITY,
+                    &Rect::new(40.0, 0.0, 160.0, f64::from(HEIGHT)),
+                    None,
+                    Some(wrap_blur()),
+                );
+                scene.pop_layer();
+            },
+            &mut buffer,
+        );
+        // Offset moves the seam from x=92 to x=100. Wrap forces full capture.
+        assert_eq!(pixel(&buffer, 85, 50), [0; 3]);
+        assert_eq!(pixel(&buffer, 180, 50), [255; 3]);
+        let left = pixel(&buffer, 98, 50)[0];
+        let right = pixel(&buffer, 101, 50)[0];
+        assert!(0 < left && left < right && right < 255, "{left}, {right}");
+    }
+
+    #[test]
+    fn cpu_effect_budget_keeps_foreground_when_snapshot_does_not_fit() {
+        let panel = Rect::new(0.0, 0.0, 96.0, 32.0);
+        let mut painter = VelloCpuScenePainter::new(3072, 3072);
+        painter.fill(Fill::NonZero, Affine::IDENTITY, Color::BLACK, None, &panel);
+        painter.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::WHITE,
+            None,
+            &Rect::new(16.0, 0.0, 32.0, 32.0),
+        );
+        // The two filter surfaces and one blur scratch fit. Adding a full
+        // snapshot crosses the cap once this push reserves its foreground.
+        painter.push_layer(
+            Mix::Normal,
+            1.0,
+            Affine::IDENTITY,
+            &panel,
+            Some(offset()),
+            Some(wrap_blur()),
+        );
+        painter.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::WHITE,
+            None,
+            &Rect::new(64.0, 0.0, 80.0, 32.0),
+        );
+        painter.pop_layer();
+
+        let output = painter.finish();
+        assert_eq!(output.sample(15, 16).r, 0);
+        assert_eq!(output.sample(16, 16).r, 255);
+        assert_eq!(output.sample(65, 16).r, 0);
+        assert_eq!(output.sample(75, 16).r, 255);
+    }
+
+    #[test]
+    fn cpu_effect_budget_draws_fourth_foreground_layer_without_filter() {
+        let panel = Rect::new(0.0, 0.0, 32.0, 32.0);
+        let mut painter = VelloCpuScenePainter::new(3072, 3072);
+        for _ in 0..3 {
+            painter.push_layer(
+                Mix::Normal,
+                1.0,
+                Affine::IDENTITY,
+                &panel,
+                Some(offset()),
+                None,
+            );
+            painter.pop_layer();
+        }
+        draw_offset(&mut painter, &panel);
+        painter.pop_layer();
+        assert_eq!(painter.finish().sample(3, 16).r, 255);
+    }
+
+    #[test]
+    fn cpu_effect_budget_reserves_reopened_filter_before_capture() {
+        let panel = Rect::new(0.0, 0.0, 96.0, 32.0);
+        let mut painter = VelloCpuScenePainter::new(3072, 3072);
+        painter.push_layer(
+            Mix::Normal,
+            1.0,
+            Affine::IDENTITY,
+            &panel,
+            Some(offset()),
+            None,
+        );
+        painter.fill(Fill::NonZero, Affine::IDENTITY, Color::BLACK, None, &panel);
+        // Two recorded filters plus a snapshot fit. The reopened ancestor
+        // adds a third Vello pixmap and makes the same capture exceed the cap.
+        painter.push_layer(
+            Mix::Normal,
+            1.0,
+            Affine::IDENTITY,
+            &panel,
+            None,
+            Some(white_flood()),
+        );
+        assert_eq!(painter.open_layers(), 2);
+        painter.pop_layer();
+        painter.pop_layer();
+        assert_eq!(painter.finish().sample(40, 16).r, 0);
+    }
+
+    #[test]
+    fn cpu_effect_budget_skips_ninth_backdrop_without_skipping_layer() {
+        let mut painter = VelloCpuScenePainter::new(WIDTH as u16, HEIGHT as u16);
+        let canvas = Rect::new(0.0, 0.0, f64::from(WIDTH), f64::from(HEIGHT));
+        painter.fill(Fill::NonZero, Affine::IDENTITY, Color::BLACK, None, &canvas);
+        for _ in 0..8 {
+            painter.push_layer(
+                Mix::Normal,
+                1.0,
+                Affine::IDENTITY,
+                &canvas,
+                None,
+                Some(wrap_blur()),
+            );
+            painter.pop_layer();
+        }
+        painter.push_layer(
+            Mix::Normal,
+            1.0,
+            Affine::IDENTITY,
+            &canvas,
+            None,
+            Some(white_flood()),
+        );
+        assert_eq!(painter.open_layers(), 1);
+        painter.pop_layer();
+        assert_eq!(painter.finish().sample(100, 50).r, 0);
+    }
 }
