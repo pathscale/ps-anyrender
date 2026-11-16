@@ -4,7 +4,7 @@ use bytes::Buf;
 
 use crate::bounded_woff2::{
     Point, compute_checksum,
-    error::{WuffErr, bail_if, bail_with_msg_if, u32_will_overflow, usize_will_overflow},
+    error::{WuffErr, bail_if, u32_will_overflow, usize_will_overflow},
     output::Output,
     variable_length::BufVariableExt as _,
 };
