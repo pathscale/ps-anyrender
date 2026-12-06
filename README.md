@@ -116,3 +116,7 @@ Unless you explicitly state otherwise, any contribution intentionally submitted 
 [kurbo]: https://crates.io/crates/kurbo
 [Rust Code of Conduct]: https://www.rust-lang.org/policies/code-of-conduct
 
+
+## Build status
+
+Temporarily broken for outside builds: this depends on private crates (`ekojit`, `ps-codegen`, and the crates.vip registry) that will be open sourced later. Until then it only builds inside the PathScale workspace with those checkouts next to it.
