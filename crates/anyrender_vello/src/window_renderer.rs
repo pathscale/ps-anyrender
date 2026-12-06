@@ -471,7 +471,7 @@ impl WindowRenderer for VelloWindowRenderer {
             state.renderer.mark_override_image_dirty(handle);
         }
 
-        crate::backdrop::execute(
+        let render_result = crate::backdrop::execute(
             &mut self.backdrop,
             &mut state.renderer,
             render_surface.device(),
@@ -485,8 +485,16 @@ impl WindowRenderer for VelloWindowRenderer {
                 height: render_surface.config.height,
                 antialiasing_method: self.config.antialiasing_method,
             },
-        )
-        .expect("failed to render to texture");
+        );
+        if let Err(err) = render_result {
+            log::warn!("failed to render to texture, dropping frame: {err:?}");
+            self.backdrop
+                .end_frame(&mut state.renderer, &mut self.texture_handles);
+            drop(texture_view);
+            render_surface.clear_surface_texture();
+            self.scene.reset();
+            return;
+        }
         timer.record_time("render");
 
         // Before the present, which can bail out early: the pool has to be told
@@ -506,7 +514,9 @@ impl WindowRenderer for VelloWindowRenderer {
         // configuration. Waiting for the GPU to finish here serializes CPU scene building
         // with GPU execution and prevents high-refresh displays from using the frame queue.
         // A non-blocking poll still advances mapping callbacks and resource retirement.
-        render_surface.device().poll(wgpu::PollType::Poll).unwrap();
+        if let Err(err) = render_surface.device().poll(wgpu::PollType::Poll) {
+            log::warn!("device poll failed: {err:?}");
+        }
 
         timer.record_time("poll");
         timer.print_times("vello: ");
