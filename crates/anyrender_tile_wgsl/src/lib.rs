@@ -15,6 +15,10 @@ pub mod cpu_ref;
 pub mod metal_shim;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_executor;
+#[cfg(feature = "wgpu")]
+pub mod window_renderer;
+#[cfg(feature = "wgpu")]
+pub use window_renderer::{TileRendererOptions, TileWindowRenderer};
 
 /// Tile edge length in physical pixels (512x512 = 1 MiB per BGRA8 tile).
 pub const TILE_SIZE: u32 = 512;

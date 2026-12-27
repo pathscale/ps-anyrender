@@ -32,10 +32,17 @@ pub struct WgpuTileExecutor {
     staging_buf: wgpu::Buffer,
     surface_width: u32,
     surface_height: u32,
+    surface_stride_px: u32,
+}
+
+/// Align pixel stride up to 64 pixels (256 bytes), matching `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`.
+pub const fn aligned_stride_px(width: u32) -> u32 {
+    let min_w = if width == 0 { 1 } else { width };
+    (min_w + 63) & !63
 }
 
 impl WgpuTileExecutor {
-    /// Initialize a `wgpu` compute executor (Metal backend on macOS) for the given surface size.
+    /// Initialize a standalone headless `wgpu` compute executor (Metal on macOS).
     pub fn new(surface_width: u32, surface_height: u32) -> Result<Self, String> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::METAL | wgpu::Backends::VULKAN;
@@ -47,11 +54,33 @@ impl WgpuTileExecutor {
         }))
         .map_err(|e| format!("request_adapter failed: {e}"))?;
 
-        let adapter_name = format!("{} ({:?})", adapter.get_info().name, adapter.get_info().backend);
+        let adapter_name = format!(
+            "{} ({:?})",
+            adapter.get_info().name,
+            adapter.get_info().backend
+        );
 
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .map_err(|e| format!("request_device failed: {e}"))?;
+
+        Ok(Self::from_device(
+            device,
+            queue,
+            adapter_name,
+            surface_width,
+            surface_height,
+        ))
+    }
+
+    /// Initialize an executor on an existing `wgpu::Device` and `wgpu::Queue` (used by `TileWindowRenderer`).
+    pub fn from_device(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_name: String,
+        surface_width: u32,
+        surface_height: u32,
+    ) -> Self {
 
         let raster_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tile_raster"),
@@ -162,7 +191,8 @@ impl WgpuTileExecutor {
             cache: None,
         });
 
-        let surface_bytes = u64::from(surface_width) * u64::from(surface_height) * 4;
+        let surface_stride_px = aligned_stride_px(surface_width);
+        let surface_bytes = u64::from(surface_stride_px) * u64::from(surface_height.max(1)) * 4;
         let surface_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tile_surface_bgra8"),
             size: surface_bytes.max(4),
@@ -176,7 +206,7 @@ impl WgpuTileExecutor {
             mapped_at_creation: false,
         });
 
-        Ok(Self {
+        Self {
             device,
             queue,
             adapter_name,
@@ -189,7 +219,44 @@ impl WgpuTileExecutor {
             staging_buf,
             surface_width,
             surface_height,
-        })
+            surface_stride_px,
+        }
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub fn surface_buffer(&self) -> &wgpu::Buffer {
+        &self.surface_buf
+    }
+
+    pub fn surface_stride_px(&self) -> u32 {
+        self.surface_stride_px
+    }
+
+    pub fn resize_surface(&mut self, surface_width: u32, surface_height: u32) {
+        let surface_stride_px = aligned_stride_px(surface_width);
+        let surface_bytes = u64::from(surface_stride_px) * u64::from(surface_height.max(1)) * 4;
+        self.surface_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tile_surface_bgra8"),
+            size: surface_bytes.max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        self.staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tile_surface_readback"),
+            size: surface_bytes.max(4),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.surface_width = surface_width;
+        self.surface_height = surface_height;
+        self.surface_stride_px = surface_stride_px;
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -205,18 +272,20 @@ impl WgpuTileExecutor {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
-    /// Read back the current BGRA8 output surface from the GPU for pixel-diffing.
+    /// Read back the current BGRA8 output surface from the GPU (tightly packed `width * height * 4`).
     pub fn readback_surface(&self) -> Result<Vec<u8>, String> {
-        let byte_len = u64::from(self.surface_width) * u64::from(self.surface_height) * 4;
+        let row_bytes = (self.surface_width as usize) * 4;
+        let stride_bytes = (self.surface_stride_px as usize) * 4;
+        let total_bytes = (stride_bytes * self.surface_height as usize) as u64;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("tile_readback"),
             });
-        encoder.copy_buffer_to_buffer(&self.surface_buf, 0, &self.staging_buf, 0, byte_len);
+        encoder.copy_buffer_to_buffer(&self.surface_buf, 0, &self.staging_buf, 0, total_bytes);
         self.queue.submit(Some(encoder.finish()));
 
-        let slice = self.staging_buf.slice(0..byte_len);
+        let slice = self.staging_buf.slice(0..total_bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -226,7 +295,18 @@ impl WgpuTileExecutor {
             .map_err(|e| format!("map_async recv failed: {e}"))?
             .map_err(|e| format!("map_async failed: {e:?}"))?;
 
-        let data = slice.get_mapped_range().to_vec();
+        let mapped = slice.get_mapped_range();
+        let data = if stride_bytes == row_bytes {
+            mapped.to_vec()
+        } else {
+            let mut out = Vec::with_capacity(row_bytes * self.surface_height as usize);
+            for y in 0..self.surface_height as usize {
+                let start = y * stride_bytes;
+                out.extend_from_slice(&mapped[start..start + row_bytes]);
+            }
+            out
+        };
+        drop(mapped);
         self.staging_buf.unmap();
         Ok(data)
     }
