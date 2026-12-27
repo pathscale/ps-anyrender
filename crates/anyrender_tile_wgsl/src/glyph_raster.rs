@@ -238,7 +238,6 @@ fn rasterize_outline(
         alpha,
     })
 }
-
 /// Rasterize an arbitrary 2D `kurbo::Shape` (SVG icons, circles, triangles, `BezPath`)
 /// in device space into a 4x4 supersampled R8 alpha mask.
 pub fn rasterize_shape_fill(
@@ -391,6 +390,159 @@ pub fn rasterize_shape_fill(
                     let cell = &mut alpha[row_offset + px as usize];
                     *cell = cell.saturating_add((hits * 16).min(255) as u8);
                 }
+            }
+        }
+    }
+
+    Some(RasterizedGlyph {
+        width: w,
+        height: h,
+        bearing_x: x0 as f32,
+        bearing_y: y0 as f32,
+        alpha,
+    })
+}
+
+/// Rasterize an arbitrary stroked 2D `kurbo::Shape` (e.g. Back/Forward/Reload SVG icons)
+/// in device space into an antialiased R8 alpha mask via point-to-segment distance.
+pub fn rasterize_shape_stroke(
+    shape: &impl kurbo::Shape,
+    transform: kurbo::Affine,
+    stroke_width: f64,
+) -> Option<RasterizedGlyph> {
+    let mut segs: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut start = (0.0f32, 0.0f32);
+    let mut cur = (0.0f32, 0.0f32);
+    let mut has_cur = false;
+
+    for el in shape.path_elements(0.25) {
+        match el {
+            kurbo::PathEl::MoveTo(p) => {
+                let q = transform * p;
+                start = (q.x as f32, q.y as f32);
+                cur = start;
+                has_cur = true;
+            }
+            kurbo::PathEl::LineTo(p) => {
+                let q = transform * p;
+                let next = (q.x as f32, q.y as f32);
+                if has_cur {
+                    segs.push((cur.0, cur.1, next.0, next.1));
+                }
+                cur = next;
+            }
+            kurbo::PathEl::QuadTo(c, p) => {
+                let qc = transform * c;
+                let qp = transform * p;
+                let (x0, y0) = cur;
+                let (cx, cy) = (qc.x as f32, qc.y as f32);
+                let (x2, y2) = (qp.x as f32, qp.y as f32);
+                const STEPS: usize = 6;
+                let (mut px, mut py) = (x0, y0);
+                for i in 1..=STEPS {
+                    let t = i as f32 / STEPS as f32;
+                    let mt = 1.0 - t;
+                    let nx = mt * mt * x0 + 2.0 * mt * t * cx + t * t * x2;
+                    let ny = mt * mt * y0 + 2.0 * mt * t * cy + t * t * y2;
+                    segs.push((px, py, nx, ny));
+                    px = nx;
+                    py = ny;
+                }
+                cur = (x2, y2);
+            }
+            kurbo::PathEl::CurveTo(c0, c1, p) => {
+                let qc0 = transform * c0;
+                let qc1 = transform * c1;
+                let qp = transform * p;
+                let (x0, y0) = cur;
+                let (c0x, c0y) = (qc0.x as f32, qc0.y as f32);
+                let (c1x, c1y) = (qc1.x as f32, qc1.y as f32);
+                let (x3, y3) = (qp.x as f32, qp.y as f32);
+                const STEPS: usize = 8;
+                let (mut px, mut py) = (x0, y0);
+                for i in 1..=STEPS {
+                    let t = i as f32 / STEPS as f32;
+                    let mt = 1.0 - t;
+                    let nx = mt * mt * mt * x0
+                        + 3.0 * mt * mt * t * c0x
+                        + 3.0 * mt * t * t * c1x
+                        + t * t * t * x3;
+                    let ny = mt * mt * mt * y0
+                        + 3.0 * mt * mt * t * c0y
+                        + 3.0 * mt * t * t * c1y
+                        + t * t * t * y3;
+                    segs.push((px, py, nx, ny));
+                    px = nx;
+                    py = ny;
+                }
+                cur = (x3, y3);
+            }
+            kurbo::PathEl::ClosePath => {
+                if has_cur {
+                    segs.push((cur.0, cur.1, start.0, start.1));
+                    cur = start;
+                }
+            }
+        }
+    }
+    if segs.is_empty() {
+        return None;
+    }
+
+    let [a, b, c, d, _, _] = transform.as_coeffs();
+    let scale = ((a * a + b * b).sqrt() + (c * c + d * d).sqrt()) * 0.5;
+    let half_w = ((stroke_width * scale.max(1.0)) as f32 * 0.5).max(0.5);
+    let pad = half_w.ceil() as i32 + 1;
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(x0, y0, x1, y1) in &segs {
+        min_x = min_x.min(x0).min(x1);
+        min_y = min_y.min(y0).min(y1);
+        max_x = max_x.max(x0).max(x1);
+        max_y = max_y.max(y0).max(y1);
+    }
+
+    let x0 = min_x.floor() as i32 - pad;
+    let y0 = min_y.floor() as i32 - pad;
+    let x1 = max_x.ceil() as i32 + pad;
+    let y1 = max_y.ceil() as i32 + pad;
+    let w_i32 = x1 - x0;
+    let h_i32 = y1 - y0;
+    if w_i32 <= 0 || h_i32 <= 0 || w_i32 > 512 || h_i32 > 512 {
+        return None;
+    }
+    let w = w_i32 as u32;
+    let h = h_i32 as u32;
+    let mut alpha = vec![0u8; (w * h) as usize];
+
+    for py in 0..h {
+        let cy = y0 as f32 + py as f32 + 0.5;
+        let row = (py * w) as usize;
+        for px in 0..w {
+            let cx = x0 as f32 + px as f32 + 0.5;
+            let mut min_d2 = f32::INFINITY;
+            for &(sx0, sy0, sx1, sy1) in &segs {
+                let dx = sx1 - sx0;
+                let dy = sy1 - sy0;
+                let len2 = dx * dx + dy * dy;
+                let t = if len2 > 1e-6 {
+                    (((cx - sx0) * dx + (cy - sy0) * dy) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let qx = sx0 + t * dx - cx;
+                let qy = sy0 + t * dy - cy;
+                let d2 = qx * qx + qy * qy;
+                if d2 < min_d2 {
+                    min_d2 = d2;
+                }
+            }
+            let cov = (half_w + 0.5 - min_d2.sqrt()).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                alpha[row + px as usize] = (cov * 255.0 + 0.5).min(255.0) as u8;
             }
         }
     }

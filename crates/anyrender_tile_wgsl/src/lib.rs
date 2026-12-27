@@ -634,13 +634,44 @@ impl PaintScene for TileScene {
         let Some(rect) = self.clip_rect(bounds) else {
             return;
         };
+        let paint = brush.into();
+        let is_rect_like = shape.as_rect().is_some() || shape.as_rounded_rect().is_some();
+        if !is_rect_like {
+            if let Some(mask) = glyph_raster::rasterize_shape_stroke(shape, transform, style.width)
+            {
+                let mask_rect = Rect::new(
+                    f64::from(mask.bearing_x),
+                    f64::from(mask.bearing_y),
+                    f64::from(mask.bearing_x + mask.width as f32),
+                    f64::from(mask.bearing_y + mask.height as f32),
+                );
+                if let Some(clipped) = self.clip_rect(mask_rect) {
+                    let offset = self.push_glyph_mask(&mask.alpha);
+                    self.primitives.push(TilePrimitive {
+                        kind: prim_kind::GLYPH_MASK,
+                        color_rgba: Self::pack_paint_rgba(paint, self.current_alpha()),
+                        x: clipped.x0 as f32,
+                        y: clipped.y0 as f32,
+                        w: clipped.width() as f32,
+                        h: clipped.height() as f32,
+                        radius: 0.0,
+                        extra0: 0.0,
+                        atlas_offset: offset,
+                        atlas_w: mask.width,
+                        atlas_h: mask.height,
+                        _pad: 0,
+                    });
+                    return;
+                }
+            }
+        }
         let radius = shape
             .as_rounded_rect()
             .map(|rr| rr.radii().top_left as f32)
             .unwrap_or(0.0);
         self.primitives.push(TilePrimitive {
             kind: prim_kind::STROKE_ROUNDED_RECT,
-            color_rgba: Self::pack_paint_rgba(brush.into(), self.current_alpha()),
+            color_rgba: Self::pack_paint_rgba(paint, self.current_alpha()),
             x: rect.x0 as f32,
             y: rect.y0 as f32,
             w: rect.width() as f32,
@@ -659,7 +690,7 @@ impl PaintScene for TileScene {
         style: Fill,
         transform: Affine,
         brush: impl Into<PaintRef<'a>>,
-        _brush_transform: Option<Affine>,
+        brush_transform: Option<Affine>,
         shape: &impl Shape,
     ) {
         let bounds = transform.transform_rect_bbox(shape.bounding_box());
@@ -670,23 +701,70 @@ impl PaintScene for TileScene {
         if let Paint::Image(img_brush) = paint {
             let img = img_brush.image;
             let raw = img.data.data();
-            let expected = (img.width as usize) * (img.height as usize) * 4;
-            if img.width > 0 && img.height > 0 && raw.len() >= expected {
-                let offset = self.push_image_rgba8(&raw[..expected]);
+            let iw = img.width as usize;
+            let ih = img.height as usize;
+            let expected = iw * ih * 4;
+            if iw > 0 && ih > 0 && raw.len() >= expected {
+                let img_xform = match brush_transform {
+                    Some(bt) => transform * bt,
+                    None => transform,
+                };
+                let img_world =
+                    img_xform.transform_rect_bbox(Rect::new(0.0, 0.0, iw as f64, ih as f64));
+                let draw_rect = rect.intersect(img_world);
+                if draw_rect.width() <= 0.0 || draw_rect.height() <= 0.0 {
+                    return;
+                }
+                let (sx0, sy0, sx1, sy1) = if brush_transform.is_some()
+                    && img_world.width() > 0.0
+                    && img_world.height() > 0.0
+                {
+                    let u0 = ((draw_rect.x0 - img_world.x0) / img_world.width()).clamp(0.0, 1.0);
+                    let v0 = ((draw_rect.y0 - img_world.y0) / img_world.height()).clamp(0.0, 1.0);
+                    let u1 = ((draw_rect.x1 - img_world.x0) / img_world.width()).clamp(0.0, 1.0);
+                    let v1 = ((draw_rect.y1 - img_world.y0) / img_world.height()).clamp(0.0, 1.0);
+                    let x0 = ((u0 * iw as f64).floor() as usize).min(iw);
+                    let y0 = ((v0 * ih as f64).floor() as usize).min(ih);
+                    let x1 = ((u1 * iw as f64).ceil() as usize).clamp(x0, iw);
+                    let y1 = ((v1 * ih as f64).ceil() as usize).clamp(y0, ih);
+                    (x0, y0, x1, y1)
+                } else {
+                    (0, 0, iw, ih)
+                };
+                let cw = sx1.saturating_sub(sx0);
+                let ch = sy1.saturating_sub(sy0);
+                if cw == 0 || ch == 0 {
+                    return;
+                }
+                let offset = if sx0 == 0 && sy0 == 0 && cw == iw && ch == ih {
+                    self.push_image_rgba8(&raw[..expected])
+                } else {
+                    let word_offset = self.atlas_data.len() as u32;
+                    for y in sy0..sy1 {
+                        let row_start = (y * iw + sx0) * 4;
+                        let row_end = row_start + cw * 4;
+                        for chunk in raw[row_start..row_end].chunks_exact(4) {
+                            self.atlas_data.push(u32::from_le_bytes([
+                                chunk[0], chunk[1], chunk[2], chunk[3],
+                            ]));
+                        }
+                    }
+                    word_offset
+                };
                 let alpha = (self.current_alpha() * img_brush.sampler.alpha).clamp(0.0, 1.0);
                 let a = ((alpha * 255.0) + 0.5) as u32;
                 self.primitives.push(TilePrimitive {
                     kind: prim_kind::IMAGE_RGBA8,
                     color_rgba: 0xFFFF_FF00 | (a & 255),
-                    x: rect.x0 as f32,
-                    y: rect.y0 as f32,
-                    w: rect.width() as f32,
-                    h: rect.height() as f32,
+                    x: draw_rect.x0 as f32,
+                    y: draw_rect.y0 as f32,
+                    w: draw_rect.width() as f32,
+                    h: draw_rect.height() as f32,
                     radius: 0.0,
                     extra0: 0.0,
                     atlas_offset: offset,
-                    atlas_w: img.width,
-                    atlas_h: img.height,
+                    atlas_w: cw as u32,
+                    atlas_h: ch as u32,
                     _pad: 0,
                 });
                 return;
