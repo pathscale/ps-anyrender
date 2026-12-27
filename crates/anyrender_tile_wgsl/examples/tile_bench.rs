@@ -3,16 +3,18 @@
 //! Run with:
 //! `cargo run --release -p ps-anyrender-tile-wgsl --features wgpu --example tile_bench`
 
+use anyrender::filters::{Filter, FilterEffect};
 use anyrender::PaintScene;
 use anyrender_tile_wgsl::{
-    TILE_PRESENT_WGSL, TILE_RASTER_WGSL, TileGrid, TileScene,
+    TILE_BACKDROP_BLUR_WGSL, TILE_PRESENT_WGSL, TILE_RASTER_WGSL, TileGrid, TileScene,
     cpu_ref::{CpuRefExecutor, diff_bgra8},
     metal_shim::capture_metal_compute_binary,
     wgpu_executor::WgpuTileExecutor,
 };
 use kurbo::{Affine, Rect, RoundedRect, Stroke};
-use peniko::{Color, Fill};
+use peniko::{BlendMode, Color, Fill};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 fn build_demo_scene(card_count: usize, dirty_offset: f64) -> TileScene {
@@ -63,6 +65,25 @@ fn build_demo_scene(card_count: usize, dirty_offset: f64) -> TileScene {
             &pill,
         );
     }
+    // Frosted glass overlay panel (backdrop-filter: blur(8px) + translucent tint + crisp border)
+    let glass = RoundedRect::new(160.0, 180.0, 960.0, 620.0, 24.0);
+    let blur = Arc::new(Filter::single(FilterEffect::blur(8.0)));
+    scene.push_layer(BlendMode::default(), 1.0, Affine::IDENTITY, &glass, None, Some(blur));
+    scene.fill(
+        Fill::NonZero,
+        Affine::IDENTITY,
+        Color::from_rgba8(255, 255, 255, 110),
+        None,
+        &glass,
+    );
+    scene.stroke(
+        &Stroke::new(2.0),
+        Affine::IDENTITY,
+        Color::from_rgba8(255, 255, 255, 200),
+        None,
+        &glass,
+    );
+    scene.pop_layer();
     scene
 }
 
@@ -77,6 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (name, wgsl) in [
         ("tile_raster", TILE_RASTER_WGSL),
         ("tile_present", TILE_PRESENT_WGSL),
+        ("tile_backdrop_blur", TILE_BACKDROP_BLUR_WGSL),
     ] {
         let out_path = format!("/tmp/{name}.metallib.bin");
         match capture_metal_compute_binary(wgsl, "main", Path::new(&out_path)) {

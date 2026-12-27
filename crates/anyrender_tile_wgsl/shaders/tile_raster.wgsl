@@ -9,7 +9,7 @@ struct TileUniforms {
     prim_start: u32,
     prim_count: u32,
     clear_bgra: u32,
-    _pad: u32,
+    preserve_dst: u32,
 }
 
 // Kind values:
@@ -95,7 +95,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         uniforms.origin_y + f32(gid.y) + 0.5,
     );
 
+    let idx = gid.y * uniforms.tile_width + gid.x;
     var color = unpack_bgra(uniforms.clear_bgra);
+    if (uniforms.preserve_dst != 0u) {
+        color = unpack_bgra(tile_pixels[idx]);
+    }
     let end = uniforms.prim_start + uniforms.prim_count;
 
     for (var i = uniforms.prim_start; i < end; i = i + 1u) {
@@ -154,6 +158,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    let idx = gid.y * uniforms.tile_width + gid.x;
     tile_pixels[idx] = pack_bgra(color);
 }

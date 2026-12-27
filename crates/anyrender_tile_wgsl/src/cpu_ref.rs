@@ -110,75 +110,157 @@ impl TileExecutor for CpuRefExecutor {
             .entry(coord)
             .or_insert_with(|| vec![0u32; (TILE_SIZE * TILE_SIZE) as usize]);
         let clear = unpack_bgra(uniforms.clear_bgra);
-        for y in 0..uniforms.tile_height {
-            let py = uniforms.origin_y + y as f32 + 0.5;
-            let row = (y * uniforms.tile_width) as usize;
-            for x in 0..uniforms.tile_width {
-                let px = uniforms.origin_x + x as f32 + 0.5;
-                let mut color = clear;
-                for prim in primitives {
-                    if prim.kind == 4 && prim.atlas_w > 0 && prim.atlas_h > 0 {
-                        if px >= prim.x
-                            && px < prim.x + prim.w
-                            && py >= prim.y
-                            && py < prim.y + prim.h
-                        {
-                            let u = ((px - prim.x) / prim.w.max(1.0)).clamp(0.0, 0.999999);
-                            let v = ((py - prim.y) / prim.h.max(1.0)).clamp(0.0, 0.999999);
-                            let sx = (u * prim.atlas_w as f32) as u32;
-                            let sy = (v * prim.atlas_h as f32) as u32;
-                            let idx = (prim.atlas_offset + sy * prim.atlas_w + sx) as usize;
-                            if let Some(&packed) = atlas_data.get(idx) {
-                                let alpha_mul = (prim.color_rgba & 255) as f32 / 255.0;
-                                color = blend_over(color, unpack_rgba_le(packed), alpha_mul);
-                            }
-                        }
-                        continue;
-                    }
-                    if prim.kind == 3 && prim.atlas_w > 0 && prim.atlas_h > 0 {
-                        if px >= prim.x
-                            && px < prim.x + prim.w
-                            && py >= prim.y
-                            && py < prim.y + prim.h
-                        {
-                            let u = ((px - prim.x) / prim.w.max(1.0)).clamp(0.0, 0.999999);
-                            let v = ((py - prim.y) / prim.h.max(1.0)).clamp(0.0, 0.999999);
-                            let sx = (u * prim.atlas_w as f32) as u32;
-                            let sy = (v * prim.atlas_h as f32) as u32;
-                            let byte_idx = prim.atlas_offset + sy * prim.atlas_w + sx;
-                            if let Some(&word) = atlas_data.get((byte_idx >> 2) as usize) {
-                                let cov = ((word >> ((byte_idx & 3) * 8)) & 255) as f32 / 255.0;
-                                if cov > 0.0 {
-                                    color = blend_over(color, unpack_rgba_be(prim.color_rgba), cov);
+        let w = uniforms.tile_width as usize;
+        let h = uniforms.tile_height as usize;
+
+        // Split primitive stream at BACKDROP_BLUR barriers to match the GPU multi-pass path.
+        let mut cursor = 0usize;
+        let mut preserve = uniforms.preserve_dst != 0;
+        while cursor <= primitives.len() {
+            let next_blur = primitives[cursor..]
+                .iter()
+                .position(|p| p.kind == crate::prim_kind::BACKDROP_BLUR)
+                .map(|rel| cursor + rel);
+            let seg_end = next_blur.unwrap_or(primitives.len());
+            let seg = &primitives[cursor..seg_end];
+
+            if !preserve || !seg.is_empty() {
+                for y in 0..h {
+                    let py = uniforms.origin_y + y as f32 + 0.5;
+                    let row = y * w;
+                    for x in 0..w {
+                        let px = uniforms.origin_x + x as f32 + 0.5;
+                        let mut color = if preserve {
+                            unpack_bgra(buf[row + x])
+                        } else {
+                            clear
+                        };
+                        for prim in seg {
+                            if prim.kind == 4 && prim.atlas_w > 0 && prim.atlas_h > 0 {
+                                if px >= prim.x
+                                    && px < prim.x + prim.w
+                                    && py >= prim.y
+                                    && py < prim.y + prim.h
+                                {
+                                    let u = ((px - prim.x) / prim.w.max(1.0)).clamp(0.0, 0.999999);
+                                    let v = ((py - prim.y) / prim.h.max(1.0)).clamp(0.0, 0.999999);
+                                    let sx = (u * prim.atlas_w as f32) as u32;
+                                    let sy = (v * prim.atlas_h as f32) as u32;
+                                    let idx = (prim.atlas_offset + sy * prim.atlas_w + sx) as usize;
+                                    if let Some(&packed) = atlas_data.get(idx) {
+                                        let alpha_mul = (prim.color_rgba & 255) as f32 / 255.0;
+                                        color =
+                                            blend_over(color, unpack_rgba_le(packed), alpha_mul);
+                                    }
                                 }
+                                continue;
+                            }
+                            if prim.kind == 3 && prim.atlas_w > 0 && prim.atlas_h > 0 {
+                                if px >= prim.x
+                                    && px < prim.x + prim.w
+                                    && py >= prim.y
+                                    && py < prim.y + prim.h
+                                {
+                                    let u = ((px - prim.x) / prim.w.max(1.0)).clamp(0.0, 0.999999);
+                                    let v = ((py - prim.y) / prim.h.max(1.0)).clamp(0.0, 0.999999);
+                                    let sx = (u * prim.atlas_w as f32) as u32;
+                                    let sy = (v * prim.atlas_h as f32) as u32;
+                                    let byte_idx = prim.atlas_offset + sy * prim.atlas_w + sx;
+                                    if let Some(&word) = atlas_data.get((byte_idx >> 2) as usize) {
+                                        let cov =
+                                            ((word >> ((byte_idx & 3) * 8)) & 255) as f32 / 255.0;
+                                        if cov > 0.0 {
+                                            color = blend_over(
+                                                color,
+                                                unpack_rgba_be(prim.color_rgba),
+                                                cov,
+                                            );
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            let hx = prim.w * 0.5;
+                            let hy = prim.h * 0.5;
+                            let cx = prim.x + hx;
+                            let cy = prim.y + hy;
+                            let dist = sdf_rounded_rect(px, py, cx, cy, hx, hy, prim.radius);
+                            let cov = match prim.kind {
+                                0 | 3 => (0.5 - dist).clamp(0.0, 1.0),
+                                1 => {
+                                    let half_stroke = (prim.extra0 * 0.5).max(0.5);
+                                    let ring = dist.abs() - half_stroke;
+                                    (0.5 - ring).clamp(0.0, 1.0)
+                                }
+                                2 => {
+                                    let blur = prim.extra0.max(1.0);
+                                    (0.5 - dist / (blur * 2.0)).clamp(0.0, 1.0)
+                                }
+                                _ => 0.0,
+                            };
+                            if cov > 0.0 {
+                                color = blend_over(color, unpack_rgba_be(prim.color_rgba), cov);
                             }
                         }
-                        continue;
-                    }
-                    let hx = prim.w * 0.5;
-                    let hy = prim.h * 0.5;
-                    let cx = prim.x + hx;
-                    let cy = prim.y + hy;
-                    let dist = sdf_rounded_rect(px, py, cx, cy, hx, hy, prim.radius);
-                    let cov = match prim.kind {
-                        0 | 3 => (0.5 - dist).clamp(0.0, 1.0),
-                        1 => {
-                            let half_stroke = (prim.extra0 * 0.5).max(0.5);
-                            let ring = dist.abs() - half_stroke;
-                            (0.5 - ring).clamp(0.0, 1.0)
-                        }
-                        2 => {
-                            let blur = prim.extra0.max(1.0);
-                            (0.5 - dist / (blur * 2.0)).clamp(0.0, 1.0)
-                        }
-                        _ => 0.0,
-                    };
-                    if cov > 0.0 {
-                        color = blend_over(color, unpack_rgba_be(prim.color_rgba), cov);
+                        buf[row + x] = pack_bgra(color);
                     }
                 }
-                buf[row + x as usize] = pack_bgra(color);
             }
+            preserve = true;
+
+            let Some(blur_idx) = next_blur else {
+                break;
+            };
+            let bp = primitives[blur_idx];
+            let src = buf.clone();
+            let sigma = bp.extra0.clamp(0.5, 32.0);
+            let step = (sigma * 0.5).ceil().max(1.0) as i32;
+            let inv_two_sigma2 = 0.5 / (sigma * sigma);
+            let max_x = w as i32 - 1;
+            let max_y = h as i32 - 1;
+            let hx = bp.w * 0.5;
+            let hy = bp.h * 0.5;
+            let cx = bp.x + hx;
+            let cy = bp.y + hy;
+            for y in 0..h {
+                let py = uniforms.origin_y + y as f32 + 0.5;
+                let row = y * w;
+                for x in 0..w {
+                    let px = uniforms.origin_x + x as f32 + 0.5;
+                    let dist = sdf_rounded_rect(px, py, cx, cy, hx, hy, bp.radius);
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let mut acc = [0.0f32; 4];
+                    let mut wsum = 0.0f32;
+                    for dy in -3..=3 {
+                        let oy = dy * step;
+                        let sy = (y as i32 + oy).clamp(0, max_y) as usize;
+                        let srow = sy * w;
+                        for dx in -3..=3 {
+                            let ox = dx * step;
+                            let sx = (x as i32 + ox).clamp(0, max_x) as usize;
+                            let d2 = (ox * ox + oy * oy) as f32;
+                            let wt = (-d2 * inv_two_sigma2).exp();
+                            let c = unpack_bgra(src[srow + sx]);
+                            for ch in 0..4 {
+                                acc[ch] += c[ch] * wt;
+                            }
+                            wsum += wt;
+                        }
+                    }
+                    let orig = unpack_bgra(src[row + x]);
+                    let inv_w = 1.0 / wsum.max(1e-5);
+                    let mut out = [0.0f32; 4];
+                    for ch in 0..4 {
+                        let blurred = acc[ch] * inv_w;
+                        out[ch] = orig[ch] * (1.0 - cov) + blurred * cov;
+                    }
+                    buf[row + x] = pack_bgra(out);
+                }
+            }
+            cursor = blur_idx + 1;
         }
         Ok(())
     }

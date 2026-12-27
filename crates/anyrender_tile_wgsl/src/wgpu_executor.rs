@@ -2,8 +2,8 @@
 //! and `TILE_PRESENT_WGSL` for side-by-side benchmarking against direct Apple9 GPU (`envyrs`).
 
 use crate::{
-    PresentUniforms, TILE_PRESENT_WGSL, TILE_RASTER_WGSL, TILE_SIZE, TileCoord, TileExecutor,
-    TilePrimitive, TileUniforms,
+    BlurUniforms, PresentUniforms, TILE_BACKDROP_BLUR_WGSL, TILE_PRESENT_WGSL, TILE_RASTER_WGSL,
+    TILE_SIZE, TileCoord, TileExecutor, TilePrimitive, TileUniforms, prim_kind,
 };
 use rustc_hash::FxHashMap;
 use wgpu::util::DeviceExt;
@@ -27,6 +27,9 @@ pub struct WgpuTileExecutor {
     raster_bgl: wgpu::BindGroupLayout,
     present_pipeline: wgpu::ComputePipeline,
     present_bgl: wgpu::BindGroupLayout,
+    blur_pipeline: wgpu::ComputePipeline,
+    blur_bgl: wgpu::BindGroupLayout,
+    tile_scratch: wgpu::Buffer,
     tiles: FxHashMap<TileCoord, wgpu::Buffer>,
     surface_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
@@ -201,6 +204,65 @@ impl WgpuTileExecutor {
             cache: None,
         });
 
+        let blur_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tile_backdrop_blur"),
+            source: wgpu::ShaderSource::Wgsl(TILE_BACKDROP_BLUR_WGSL.into()),
+        });
+        let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tile_blur_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let blur_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tile_blur_layout"),
+            bind_group_layouts: &[Some(&blur_bgl)],
+            immediate_size: 0,
+        });
+        let blur_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("tile_blur_pipeline"),
+            layout: Some(&blur_layout),
+            module: &blur_mod,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let tile_scratch = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tile_512_blur_scratch"),
+            size: u64::from(TILE_SIZE) * u64::from(TILE_SIZE) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let surface_stride_px = aligned_stride_px(surface_width);
         let surface_bytes = u64::from(surface_stride_px) * u64::from(surface_height.max(1)) * 4;
         let surface_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -224,6 +286,9 @@ impl WgpuTileExecutor {
             raster_bgl,
             present_pipeline,
             present_bgl,
+            blur_pipeline,
+            blur_bgl,
+            tile_scratch,
             tiles: FxHashMap::default(),
             surface_buf,
             staging_buf,
@@ -337,18 +402,10 @@ impl TileExecutor for WgpuTileExecutor {
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("tile_512_bgra8"),
                 size: tile_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             })
         });
-
-        let uniform_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("tile_raster_uniforms"),
-                contents: struct_as_bytes(uniforms),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
 
         let dummy = [TilePrimitive {
             kind: 0,
@@ -391,39 +448,119 @@ impl TileExecutor for WgpuTileExecutor {
                 usage: wgpu::BufferUsages::STORAGE,
             });
 
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tile_raster_bg"),
-            layout: &self.raster_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: prim_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: tile_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: atlas_buf.as_entire_binding(),
-                },
-            ],
-        });
-
+        let wg = TILE_SIZE.div_ceil(16);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("tile_raster_enc"),
             });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.raster_pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(TILE_SIZE.div_ceil(16), TILE_SIZE.div_ceil(16), 1);
+
+        let mut cursor = 0usize;
+        let mut preserve_dst = uniforms.preserve_dst;
+        while cursor <= primitives.len() {
+            let next_blur = primitives[cursor..]
+                .iter()
+                .position(|p| p.kind == prim_kind::BACKDROP_BLUR)
+                .map(|rel| cursor + rel);
+            let seg_end = next_blur.unwrap_or(primitives.len());
+            let seg_count = (seg_end - cursor) as u32;
+
+            if preserve_dst == 0 || seg_count > 0 {
+                let seg_uniforms = TileUniforms {
+                    prim_start: cursor as u32,
+                    prim_count: seg_count,
+                    preserve_dst,
+                    ..*uniforms
+                };
+                let uniform_buf =
+                    self.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("tile_raster_uniforms"),
+                            contents: struct_as_bytes(&seg_uniforms),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        });
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tile_raster_bg"),
+                    layout: &self.raster_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: prim_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: tile_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: atlas_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+                let mut pass =
+                    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(&self.raster_pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(wg, wg, 1);
+            }
+            preserve_dst = 1;
+
+            let Some(blur_idx) = next_blur else {
+                break;
+            };
+            let bp = primitives[blur_idx];
+            encoder.copy_buffer_to_buffer(tile_buf, 0, &self.tile_scratch, 0, tile_bytes);
+            let blur_uniforms = BlurUniforms {
+                origin_x: uniforms.origin_x,
+                origin_y: uniforms.origin_y,
+                tile_width: uniforms.tile_width,
+                tile_height: uniforms.tile_height,
+                rect_x: bp.x,
+                rect_y: bp.y,
+                rect_w: bp.w,
+                rect_h: bp.h,
+                radius: bp.radius,
+                std_dev: bp.extra0,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let blur_u_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tile_blur_uniforms"),
+                    contents: struct_as_bytes(&blur_uniforms),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let blur_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tile_blur_bg"),
+                layout: &self.blur_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: blur_u_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.tile_scratch.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: tile_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            {
+                let mut pass =
+                    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(&self.blur_pipeline);
+                pass.set_bind_group(0, &blur_bg, &[]);
+                pass.dispatch_workgroups(wg, wg, 1);
+            }
+            cursor = blur_idx + 1;
         }
         self.queue.submit(Some(encoder.finish()));
         Ok(())
