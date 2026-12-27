@@ -275,5 +275,20 @@ impl WindowRenderer for TileWindowRenderer {
         );
         active.executor.queue().submit(Some(encoder.finish()));
         frame.present();
+
+        if let Ok(dump_path) = std::env::var("CHUZZ_TILE_DUMP") {
+            if !dump_path.is_empty() && !active.scene.primitives().is_empty() {
+                if let Ok(bgra) = active.executor.readback_surface() {
+                    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                    ppm.reserve((w as usize) * (h as usize) * 3);
+                    for px in bgra.chunks_exact(4) {
+                        ppm.push(px[2]);
+                        ppm.push(px[1]);
+                        ppm.push(px[0]);
+                    }
+                    let _ = std::fs::write(&dump_path, &ppm);
+                }
+            }
+        }
     }
 }
