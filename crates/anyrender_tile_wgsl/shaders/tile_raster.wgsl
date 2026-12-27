@@ -16,7 +16,8 @@ struct TileUniforms {
 // 0 = filled rect / rounded rect
 // 1 = stroked rounded rect (stroke_width in extra0)
 // 2 = box shadow (std_dev in extra0)
-// 3 = glyph / image quad
+// 3 = glyph R8 alpha mask (byte offset in atlas_offset, dimensions atlas_w x atlas_h)
+// 4 = RGBA8 image quad (u32 word offset in atlas_offset, dimensions atlas_w x atlas_h)
 struct TilePrimitive {
     kind: u32,
     color_rgba: u32,
@@ -26,17 +27,30 @@ struct TilePrimitive {
     h: f32,
     radius: f32,
     extra0: f32,
+    atlas_offset: u32,
+    atlas_w: u32,
+    atlas_h: u32,
+    _pad: u32,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: TileUniforms;
 @group(0) @binding(1) var<storage, read> primitives: array<TilePrimitive>;
 @group(0) @binding(2) var<storage, read_write> tile_pixels: array<u32>;
+@group(0) @binding(3) var<storage, read> atlas_data: array<u32>;
 
-fn unpack_rgba(c: u32) -> vec4<f32> {
+fn unpack_rgba_be(c: u32) -> vec4<f32> {
     let r = f32((c >> 24u) & 255u) / 255.0;
     let g = f32((c >> 16u) & 255u) / 255.0;
     let b = f32((c >> 8u) & 255u) / 255.0;
     let a = f32(c & 255u) / 255.0;
+    return vec4<f32>(r, g, b, a);
+}
+
+fn unpack_rgba_le(c: u32) -> vec4<f32> {
+    let r = f32(c & 255u) / 255.0;
+    let g = f32((c >> 8u) & 255u) / 255.0;
+    let b = f32((c >> 16u) & 255u) / 255.0;
+    let a = f32((c >> 24u) & 255u) / 255.0;
     return vec4<f32>(r, g, b, a);
 }
 
@@ -86,6 +100,38 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     for (var i = uniforms.prim_start; i < end; i = i + 1u) {
         let prim = primitives[i];
+
+        if (prim.kind == 4u && prim.atlas_w > 0u && prim.atlas_h > 0u) {
+            if (px.x >= prim.x && px.x < prim.x + prim.w && px.y >= prim.y && px.y < prim.y + prim.h) {
+                let u = clamp((px.x - prim.x) / max(prim.w, 1.0), 0.0, 0.999999);
+                let v = clamp((px.y - prim.y) / max(prim.h, 1.0), 0.0, 0.999999);
+                let sx = u32(u * f32(prim.atlas_w));
+                let sy = u32(v * f32(prim.atlas_h));
+                let packed = atlas_data[prim.atlas_offset + sy * prim.atlas_w + sx];
+                let src = unpack_rgba_le(packed);
+                let alpha_mul = f32(prim.color_rgba & 255u) / 255.0;
+                color = blend_over(color, src, alpha_mul);
+            }
+            continue;
+        }
+
+        if (prim.kind == 3u && prim.atlas_w > 0u && prim.atlas_h > 0u) {
+            if (px.x >= prim.x && px.x < prim.x + prim.w && px.y >= prim.y && px.y < prim.y + prim.h) {
+                let u = clamp((px.x - prim.x) / max(prim.w, 1.0), 0.0, 0.999999);
+                let v = clamp((px.y - prim.y) / max(prim.h, 1.0), 0.0, 0.999999);
+                let sx = u32(u * f32(prim.atlas_w));
+                let sy = u32(v * f32(prim.atlas_h));
+                let byte_idx = prim.atlas_offset + sy * prim.atlas_w + sx;
+                let word = atlas_data[byte_idx >> 2u];
+                let cov = f32((word >> ((byte_idx & 3u) * 8u)) & 255u) / 255.0;
+                if (cov > 0.0) {
+                    let src = unpack_rgba_be(prim.color_rgba);
+                    color = blend_over(color, src, cov);
+                }
+            }
+            continue;
+        }
+
         let half_size = vec2<f32>(prim.w * 0.5, prim.h * 0.5);
         let center = vec2<f32>(prim.x + half_size.x, prim.y + half_size.y);
         let dist = sdf_rounded_rect(px, center, half_size, prim.radius);
@@ -103,7 +149,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         if (cov > 0.0) {
-            let src = unpack_rgba(prim.color_rgba);
+            let src = unpack_rgba_be(prim.color_rgba);
             color = blend_over(color, src, cov);
         }
     }

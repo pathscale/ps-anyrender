@@ -40,12 +40,21 @@ impl CpuRefExecutor {
     }
 }
 
-fn unpack_rgba(c: u32) -> [f32; 4] {
+fn unpack_rgba_be(c: u32) -> [f32; 4] {
     [
         ((c >> 24) & 255) as f32 / 255.0,
         ((c >> 16) & 255) as f32 / 255.0,
         ((c >> 8) & 255) as f32 / 255.0,
         (c & 255) as f32 / 255.0,
+    ]
+}
+
+fn unpack_rgba_le(c: u32) -> [f32; 4] {
+    [
+        (c & 255) as f32 / 255.0,
+        ((c >> 8) & 255) as f32 / 255.0,
+        ((c >> 16) & 255) as f32 / 255.0,
+        ((c >> 24) & 255) as f32 / 255.0,
     ]
 }
 
@@ -94,6 +103,7 @@ impl TileExecutor for CpuRefExecutor {
         coord: TileCoord,
         uniforms: &TileUniforms,
         primitives: &[TilePrimitive],
+        atlas_data: &[u32],
     ) -> Result<(), Self::Error> {
         let buf = self
             .tiles
@@ -107,6 +117,44 @@ impl TileExecutor for CpuRefExecutor {
                 let px = uniforms.origin_x + x as f32 + 0.5;
                 let mut color = clear;
                 for prim in primitives {
+                    if prim.kind == 4 && prim.atlas_w > 0 && prim.atlas_h > 0 {
+                        if px >= prim.x
+                            && px < prim.x + prim.w
+                            && py >= prim.y
+                            && py < prim.y + prim.h
+                        {
+                            let u = ((px - prim.x) / prim.w.max(1.0)).clamp(0.0, 0.999999);
+                            let v = ((py - prim.y) / prim.h.max(1.0)).clamp(0.0, 0.999999);
+                            let sx = (u * prim.atlas_w as f32) as u32;
+                            let sy = (v * prim.atlas_h as f32) as u32;
+                            let idx = (prim.atlas_offset + sy * prim.atlas_w + sx) as usize;
+                            if let Some(&packed) = atlas_data.get(idx) {
+                                let alpha_mul = (prim.color_rgba & 255) as f32 / 255.0;
+                                color = blend_over(color, unpack_rgba_le(packed), alpha_mul);
+                            }
+                        }
+                        continue;
+                    }
+                    if prim.kind == 3 && prim.atlas_w > 0 && prim.atlas_h > 0 {
+                        if px >= prim.x
+                            && px < prim.x + prim.w
+                            && py >= prim.y
+                            && py < prim.y + prim.h
+                        {
+                            let u = ((px - prim.x) / prim.w.max(1.0)).clamp(0.0, 0.999999);
+                            let v = ((py - prim.y) / prim.h.max(1.0)).clamp(0.0, 0.999999);
+                            let sx = (u * prim.atlas_w as f32) as u32;
+                            let sy = (v * prim.atlas_h as f32) as u32;
+                            let byte_idx = prim.atlas_offset + sy * prim.atlas_w + sx;
+                            if let Some(&word) = atlas_data.get((byte_idx >> 2) as usize) {
+                                let cov = ((word >> ((byte_idx & 3) * 8)) & 255) as f32 / 255.0;
+                                if cov > 0.0 {
+                                    color = blend_over(color, unpack_rgba_be(prim.color_rgba), cov);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let hx = prim.w * 0.5;
                     let hy = prim.h * 0.5;
                     let cx = prim.x + hx;
@@ -126,7 +174,7 @@ impl TileExecutor for CpuRefExecutor {
                         _ => 0.0,
                     };
                     if cov > 0.0 {
-                        color = blend_over(color, unpack_rgba(prim.color_rgba), cov);
+                        color = blend_over(color, unpack_rgba_be(prim.color_rgba), cov);
                     }
                 }
                 buf[row + x as usize] = pack_bgra(color);
