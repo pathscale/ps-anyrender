@@ -34,7 +34,8 @@ pub mod prim_kind {
     pub const FILL_ROUNDED_RECT: u32 = 0;
     pub const STROKE_ROUNDED_RECT: u32 = 1;
     pub const BOX_SHADOW: u32 = 2;
-    pub const GLYPH_OR_IMAGE_QUAD: u32 = 3;
+    pub const GLYPH_MASK: u32 = 3;
+    pub const IMAGE_RGBA8: u32 = 4;
 }
 
 /// Uniform block matching `TileUniforms` in `shaders/tile_raster.wgsl`.
@@ -65,7 +66,7 @@ pub struct PresentUniforms {
     pub tile_origin_y: i32,
 }
 
-/// 32-byte GPU primitive record matching `TilePrimitive` in `shaders/tile_raster.wgsl`.
+/// 48-byte GPU primitive record matching `TilePrimitive` in `shaders/tile_raster.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TilePrimitive {
@@ -77,6 +78,10 @@ pub struct TilePrimitive {
     pub h: f32,
     pub radius: f32,
     pub extra0: f32,
+    pub atlas_offset: u32,
+    pub atlas_w: u32,
+    pub atlas_h: u32,
+    pub _pad: u32,
 }
 
 impl TilePrimitive {
@@ -90,6 +95,9 @@ impl TilePrimitive {
             self.h.to_bits(),
             self.radius.to_bits(),
             self.extra0.to_bits(),
+            self.atlas_offset,
+            self.atlas_w,
+            self.atlas_h,
         ];
         for word in words {
             *state ^= u64::from(word);
@@ -144,6 +152,7 @@ pub trait TileExecutor {
         coord: TileCoord,
         uniforms: &TileUniforms,
         primitives: &[TilePrimitive],
+        atlas_data: &[u32],
     ) -> Result<(), Self::Error>;
 
     /// Evict GPU backing storage for a tile removed from [`TileGrid`].
@@ -162,6 +171,8 @@ pub struct TileGrid {
     scroll_x: i32,
     scroll_y: i32,
     tiles: FxHashMap<TileCoord, TileSlot>,
+    atlas_data: Vec<u32>,
+    atlas_hash: u64,
 }
 
 impl TileGrid {
@@ -172,6 +183,8 @@ impl TileGrid {
             scroll_x: 0,
             scroll_y: 0,
             tiles: FxHashMap::default(),
+            atlas_data: Vec::new(),
+            atlas_hash: 0,
         }
     }
 
@@ -287,17 +300,36 @@ impl TileGrid {
             }
         }
 
+        let mut next_atlas_hash = 0xcbf2_9ce4_8422_2325u64;
+        for &w in &scene.atlas_data {
+            next_atlas_hash ^= u64::from(w);
+            next_atlas_hash = next_atlas_hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        let atlas_changed = next_atlas_hash != self.atlas_hash
+            || scene.atlas_data.len() != self.atlas_data.len();
+        if atlas_changed {
+            self.atlas_data = scene.atlas_data.clone();
+            self.atlas_hash = next_atlas_hash;
+        }
+
         for (coord, prims) in next_bins {
             let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            let mut uses_atlas = false;
             for prim in &prims {
                 prim.hash_into(&mut hash);
+                if prim.atlas_w > 0 && prim.atlas_h > 0 {
+                    uses_atlas = true;
+                }
             }
             let slot = self.tiles.entry(coord).or_insert_with(|| TileSlot {
                 primitives: Vec::new(),
                 content_hash: 0,
                 dirty: true,
             });
-            if slot.content_hash != hash || slot.primitives.len() != prims.len() {
+            if slot.content_hash != hash
+                || slot.primitives.len() != prims.len()
+                || (uses_atlas && atlas_changed)
+            {
                 slot.primitives = prims;
                 slot.content_hash = hash;
                 slot.dirty = true;
@@ -376,7 +408,7 @@ impl TileGrid {
         let mut rasterized = 0usize;
         for coord in dirty {
             if let Some((uniforms, prims)) = self.pack_tile_dispatch(coord, clear_bgra) {
-                exec.raster_tile(coord, &uniforms, prims)?;
+                exec.raster_tile(coord, &uniforms, prims, &self.atlas_data)?;
                 rasterized += 1;
             }
             self.mark_clean(coord);
@@ -410,6 +442,7 @@ impl TileGrid {
 #[derive(Clone, Debug, Default)]
 pub struct TileScene {
     primitives: Vec<TilePrimitive>,
+    atlas_data: Vec<u32>,
     clip_stack: Vec<Rect>,
     alpha_stack: Vec<f32>,
 }
@@ -421,6 +454,31 @@ impl TileScene {
 
     pub fn primitives(&self) -> &[TilePrimitive] {
         &self.primitives
+    }
+
+    pub fn atlas_data(&self) -> &[u32] {
+        &self.atlas_data
+    }
+
+    /// Push a raw R8 alpha mask (e.g. rasterized glyph) into the atlas and return its byte offset.
+    pub fn push_glyph_mask(&mut self, alpha_bytes: &[u8]) -> u32 {
+        let byte_offset = (self.atlas_data.len() * 4) as u32;
+        for chunk in alpha_bytes.chunks(4) {
+            let mut buf = [0u8; 4];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            self.atlas_data.push(u32::from_le_bytes(buf));
+        }
+        byte_offset
+    }
+
+    /// Push an RGBA8 image into the atlas and return its u32 word offset.
+    pub fn push_image_rgba8(&mut self, rgba_bytes: &[u8]) -> u32 {
+        let word_offset = self.atlas_data.len() as u32;
+        for chunk in rgba_bytes.chunks_exact(4) {
+            self.atlas_data
+                .push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        word_offset
     }
 
     fn current_alpha(&self) -> f32 {
@@ -471,6 +529,7 @@ impl RenderContext for TileScene {}
 impl PaintScene for TileScene {
     fn reset(&mut self) {
         self.primitives.clear();
+        self.atlas_data.clear();
         self.clip_stack.clear();
         self.alpha_stack.clear();
     }
@@ -533,6 +592,10 @@ impl PaintScene for TileScene {
             h: rect.height() as f32,
             radius,
             extra0: style.width as f32,
+            atlas_offset: 0,
+            atlas_w: 0,
+            atlas_h: 0,
+            _pad: 0,
         });
     }
 
@@ -548,19 +611,49 @@ impl PaintScene for TileScene {
         let Some(rect) = self.clip_rect(bounds) else {
             return;
         };
+        let paint = brush.into();
+        if let Paint::Image(img_brush) = paint {
+            let img = img_brush.image;
+            let raw = img.data.data();
+            let expected = (img.width as usize) * (img.height as usize) * 4;
+            if img.width > 0 && img.height > 0 && raw.len() >= expected {
+                let offset = self.push_image_rgba8(&raw[..expected]);
+                let alpha = (self.current_alpha() * img_brush.sampler.alpha).clamp(0.0, 1.0);
+                let a = ((alpha * 255.0) + 0.5) as u32;
+                self.primitives.push(TilePrimitive {
+                    kind: prim_kind::IMAGE_RGBA8,
+                    color_rgba: 0xFFFF_FF00 | (a & 255),
+                    x: rect.x0 as f32,
+                    y: rect.y0 as f32,
+                    w: rect.width() as f32,
+                    h: rect.height() as f32,
+                    radius: 0.0,
+                    extra0: 0.0,
+                    atlas_offset: offset,
+                    atlas_w: img.width,
+                    atlas_h: img.height,
+                    _pad: 0,
+                });
+                return;
+            }
+        }
         let radius = shape
             .as_rounded_rect()
             .map(|rr| rr.radii().top_left as f32)
             .unwrap_or(0.0);
         self.primitives.push(TilePrimitive {
             kind: prim_kind::FILL_ROUNDED_RECT,
-            color_rgba: Self::pack_paint_rgba(brush.into(), self.current_alpha()),
+            color_rgba: Self::pack_paint_rgba(paint, self.current_alpha()),
             x: rect.x0 as f32,
             y: rect.y0 as f32,
             w: rect.width() as f32,
             h: rect.height() as f32,
             radius,
             extra0: 0.0,
+            atlas_offset: 0,
+            atlas_w: 0,
+            atlas_h: 0,
+            _pad: 0,
         });
     }
 
@@ -596,7 +689,7 @@ impl PaintScene for TileScene {
             let bounds = xform.transform_rect_bbox(local);
             if let Some(rect) = self.clip_rect(bounds) {
                 self.primitives.push(TilePrimitive {
-                    kind: prim_kind::GLYPH_OR_IMAGE_QUAD,
+                    kind: prim_kind::GLYPH_MASK,
                     color_rgba,
                     x: rect.x0 as f32,
                     y: rect.y0 as f32,
@@ -604,6 +697,10 @@ impl PaintScene for TileScene {
                     h: rect.height() as f32,
                     radius: 0.0,
                     extra0: f32::from_bits(glyph.id),
+                    atlas_offset: 0,
+                    atlas_w: 0,
+                    atlas_h: 0,
+                    _pad: 0,
                 });
             }
         }
@@ -630,6 +727,10 @@ impl PaintScene for TileScene {
             h: clipped.height() as f32,
             radius: radius as f32,
             extra0: std_dev as f32,
+            atlas_offset: 0,
+            atlas_w: 0,
+            atlas_h: 0,
+            _pad: 0,
         });
     }
 }

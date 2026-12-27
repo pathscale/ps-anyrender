@@ -124,6 +124,16 @@ impl WgpuTileExecutor {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -320,6 +330,7 @@ impl TileExecutor for WgpuTileExecutor {
         coord: TileCoord,
         uniforms: &TileUniforms,
         primitives: &[TilePrimitive],
+        atlas_data: &[u32],
     ) -> Result<(), Self::Error> {
         let tile_bytes = u64::from(TILE_SIZE) * u64::from(TILE_SIZE) * 4;
         let tile_buf = self.tiles.entry(coord).or_insert_with(|| {
@@ -348,6 +359,10 @@ impl TileExecutor for WgpuTileExecutor {
             h: 0.0,
             radius: 0.0,
             extra0: 0.0,
+            atlas_offset: 0,
+            atlas_w: 0,
+            atlas_h: 0,
+            _pad: 0,
         }];
         let prim_bytes = if primitives.is_empty() {
             slice_as_bytes(&dummy)
@@ -359,6 +374,20 @@ impl TileExecutor for WgpuTileExecutor {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tile_primitives"),
                 contents: prim_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+
+        let dummy_atlas = [0u32];
+        let atlas_bytes = if atlas_data.is_empty() {
+            slice_as_bytes(&dummy_atlas)
+        } else {
+            slice_as_bytes(atlas_data)
+        };
+        let atlas_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tile_atlas_data"),
+                contents: atlas_bytes,
                 usage: wgpu::BufferUsages::STORAGE,
             });
 
@@ -377,6 +406,10 @@ impl TileExecutor for WgpuTileExecutor {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: tile_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: atlas_buf.as_entire_binding(),
                 },
             ],
         });
