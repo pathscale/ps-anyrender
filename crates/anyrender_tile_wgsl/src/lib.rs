@@ -13,11 +13,15 @@ use std::sync::Arc;
 pub mod cpu_ref;
 pub mod glyph_raster;
 #[cfg(feature = "wgpu")]
+pub mod image_renderer;
+#[cfg(feature = "wgpu")]
 pub mod metal_shim;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_executor;
 #[cfg(feature = "wgpu")]
 pub mod window_renderer;
+#[cfg(feature = "wgpu")]
+pub use image_renderer::TileImageRenderer;
 #[cfg(feature = "wgpu")]
 pub use window_renderer::{TileRendererOptions, TileWindowRenderer};
 
