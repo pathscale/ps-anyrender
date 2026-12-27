@@ -656,7 +656,7 @@ impl PaintScene for TileScene {
 
     fn fill<'a>(
         &mut self,
-        _style: Fill,
+        style: Fill,
         transform: Affine,
         brush: impl Into<PaintRef<'a>>,
         _brush_transform: Option<Affine>,
@@ -690,6 +690,35 @@ impl PaintScene for TileScene {
                     _pad: 0,
                 });
                 return;
+            }
+        }
+        let is_rect_like = shape.as_rect().is_some() || shape.as_rounded_rect().is_some();
+        if !is_rect_like {
+            if let Some(mask) = glyph_raster::rasterize_shape_fill(shape, transform, style) {
+                let mask_rect = Rect::new(
+                    f64::from(mask.bearing_x),
+                    f64::from(mask.bearing_y),
+                    f64::from(mask.bearing_x + mask.width as f32),
+                    f64::from(mask.bearing_y + mask.height as f32),
+                );
+                if let Some(clipped) = self.clip_rect(mask_rect) {
+                    let offset = self.push_glyph_mask(&mask.alpha);
+                    self.primitives.push(TilePrimitive {
+                        kind: prim_kind::GLYPH_MASK,
+                        color_rgba: Self::pack_paint_rgba(paint, self.current_alpha()),
+                        x: clipped.x0 as f32,
+                        y: clipped.y0 as f32,
+                        w: clipped.width() as f32,
+                        h: clipped.height() as f32,
+                        radius: 0.0,
+                        extra0: 0.0,
+                        atlas_offset: offset,
+                        atlas_w: mask.width,
+                        atlas_h: mask.height,
+                        _pad: 0,
+                    });
+                    return;
+                }
             }
         }
         let radius = shape

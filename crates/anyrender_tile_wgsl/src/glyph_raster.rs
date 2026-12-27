@@ -238,3 +238,168 @@ fn rasterize_outline(
         alpha,
     })
 }
+
+/// Rasterize an arbitrary 2D `kurbo::Shape` (SVG icons, circles, triangles, `BezPath`)
+/// in device space into a 4x4 supersampled R8 alpha mask.
+pub fn rasterize_shape_fill(
+    shape: &impl kurbo::Shape,
+    transform: kurbo::Affine,
+    fill_rule: peniko::Fill,
+) -> Option<RasterizedGlyph> {
+    let mut pen = EdgeCollector::new();
+    for el in shape.path_elements(0.25) {
+        match el {
+            kurbo::PathEl::MoveTo(p) => {
+                let q = transform * p;
+                pen.start = (q.x as f32, q.y as f32);
+                pen.cur = pen.start;
+                pen.has_cur = true;
+            }
+            kurbo::PathEl::LineTo(p) => {
+                let q = transform * p;
+                let next = (q.x as f32, q.y as f32);
+                if pen.has_cur {
+                    pen.push_seg(pen.cur.0, pen.cur.1, next.0, next.1);
+                }
+                pen.cur = next;
+            }
+            kurbo::PathEl::QuadTo(c, p) => {
+                let qc = transform * c;
+                let qp = transform * p;
+                let (x0, y0) = pen.cur;
+                let (cx, cy) = (qc.x as f32, qc.y as f32);
+                let (x2, y2) = (qp.x as f32, qp.y as f32);
+                const STEPS: usize = 6;
+                let (mut px, mut py) = (x0, y0);
+                for i in 1..=STEPS {
+                    let t = i as f32 / STEPS as f32;
+                    let mt = 1.0 - t;
+                    let nx = mt * mt * x0 + 2.0 * mt * t * cx + t * t * x2;
+                    let ny = mt * mt * y0 + 2.0 * mt * t * cy + t * t * y2;
+                    pen.push_seg(px, py, nx, ny);
+                    px = nx;
+                    py = ny;
+                }
+                pen.cur = (x2, y2);
+            }
+            kurbo::PathEl::CurveTo(c0, c1, p) => {
+                let qc0 = transform * c0;
+                let qc1 = transform * c1;
+                let qp = transform * p;
+                let (x0, y0) = pen.cur;
+                let (c0x, c0y) = (qc0.x as f32, qc0.y as f32);
+                let (c1x, c1y) = (qc1.x as f32, qc1.y as f32);
+                let (x3, y3) = (qp.x as f32, qp.y as f32);
+                const STEPS: usize = 8;
+                let (mut px, mut py) = (x0, y0);
+                for i in 1..=STEPS {
+                    let t = i as f32 / STEPS as f32;
+                    let mt = 1.0 - t;
+                    let nx = mt * mt * mt * x0
+                        + 3.0 * mt * mt * t * c0x
+                        + 3.0 * mt * t * t * c1x
+                        + t * t * t * x3;
+                    let ny = mt * mt * mt * y0
+                        + 3.0 * mt * mt * t * c0y
+                        + 3.0 * mt * t * t * c1y
+                        + t * t * t * y3;
+                    pen.push_seg(px, py, nx, ny);
+                    px = nx;
+                    py = ny;
+                }
+                pen.cur = (x3, y3);
+            }
+            kurbo::PathEl::ClosePath => pen.close(),
+        }
+    }
+    if pen.edges.is_empty() {
+        return None;
+    }
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(x0, y0, x1, y1) in &pen.edges {
+        min_x = min_x.min(x0).min(x1);
+        min_y = min_y.min(y0).min(y1);
+        max_x = max_x.max(x0).max(x1);
+        max_y = max_y.max(y0).max(y1);
+    }
+
+    let x0 = min_x.floor() as i32 - 1;
+    let y0 = min_y.floor() as i32 - 1;
+    let x1 = max_x.ceil() as i32 + 1;
+    let y1 = max_y.ceil() as i32 + 1;
+    let w_i32 = x1 - x0;
+    let h_i32 = y1 - y0;
+    if w_i32 <= 0 || h_i32 <= 0 || w_i32 > 512 || h_i32 > 512 {
+        return None;
+    }
+    let w = w_i32 as u32;
+    let h = h_i32 as u32;
+
+    let even_odd = matches!(fill_rule, peniko::Fill::EvenOdd);
+    let mut alpha = vec![0u8; (w * h) as usize];
+    let mut crossings = Vec::with_capacity(16);
+
+    for py in 0..h {
+        let base_y = y0 as f32 + py as f32;
+        let row_offset = (py * w) as usize;
+        for sy in 0..4 {
+            let sample_y = base_y + (sy as f32 + 0.5) * 0.25;
+            crossings.clear();
+            for &(ex0, ey0, ex1, ey1) in &pen.edges {
+                let (ymin, ymax, dir) = if ey0 < ey1 {
+                    (ey0, ey1, 1i32)
+                } else {
+                    (ey1, ey0, -1i32)
+                };
+                if sample_y >= ymin && sample_y < ymax {
+                    let t = (sample_y - ey0) / (ey1 - ey0);
+                    let ix = ex0 + t * (ex1 - ex0);
+                    crossings.push((ix, dir));
+                }
+            }
+            if crossings.is_empty() {
+                continue;
+            }
+            crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for px in 0..w {
+                let base_x = x0 as f32 + px as f32;
+                let mut hits = 0u32;
+                for sx in 0..4 {
+                    let sample_x = base_x + (sx as f32 + 0.5) * 0.25;
+                    let mut winding = 0i32;
+                    for &(ix, dir) in &crossings {
+                        if ix <= sample_x {
+                            winding += dir;
+                        } else {
+                            break;
+                        }
+                    }
+                    let inside = if even_odd {
+                        (winding & 1) != 0
+                    } else {
+                        winding != 0
+                    };
+                    if inside {
+                        hits += 1;
+                    }
+                }
+                if hits > 0 {
+                    let cell = &mut alpha[row_offset + px as usize];
+                    *cell = cell.saturating_add((hits * 16).min(255) as u8);
+                }
+            }
+        }
+    }
+
+    Some(RasterizedGlyph {
+        width: w,
+        height: h,
+        bearing_x: x0 as f32,
+        bearing_y: y0 as f32,
+        alpha,
+    })
+}
