@@ -22,6 +22,7 @@ kurbo = { workspace = true }
 peniko = { workspace = true }
 color = { workspace = true }
 rustc-hash = { workspace = true }
+skrifa = "0.44"
 wgpu = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 naga = { version = "29", default-features = false, features = ["wgsl-in", "msl-out"], optional = true }

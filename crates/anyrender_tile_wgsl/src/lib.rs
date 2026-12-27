@@ -11,6 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
 pub mod cpu_ref;
+pub mod glyph_raster;
 #[cfg(feature = "wgpu")]
 pub mod metal_shim;
 #[cfg(feature = "wgpu")]
@@ -443,6 +444,7 @@ impl TileGrid {
 pub struct TileScene {
     primitives: Vec<TilePrimitive>,
     atlas_data: Vec<u32>,
+    glyph_cache: glyph_raster::GlyphRasterCache,
     clip_stack: Vec<Rect>,
     alpha_stack: Vec<f32>,
 }
@@ -659,7 +661,7 @@ impl PaintScene for TileScene {
 
     fn draw_glyphs<'a, 's: 'a>(
         &'s mut self,
-        _font: &'a FontData,
+        font: &'a FontData,
         font_size: f32,
         _hint: bool,
         _normalized_coords: &'a [NormalizedCoord],
@@ -676,18 +678,27 @@ impl PaintScene for TileScene {
             None => transform,
         };
         let color_rgba = Self::pack_paint_rgba(brush.into(), self.current_alpha() * brush_alpha);
-        let glyph_w = (font_size * 0.6).max(1.0) as f64;
-        let glyph_h = font_size.max(1.0) as f64;
+        let blob_id = font.data.id();
+        let font_bytes = font.data.data();
+        let font_index = font.index;
 
         for glyph in glyphs {
+            let Some(raster) = self
+                .glyph_cache
+                .rasterize(blob_id, font_bytes, font_index, glyph.id, font_size)
+                .cloned()
+            else {
+                continue;
+            };
             let local = Rect::new(
-                f64::from(glyph.x),
-                f64::from(glyph.y) - glyph_h,
-                f64::from(glyph.x) + glyph_w,
-                f64::from(glyph.y),
+                f64::from(glyph.x + raster.bearing_x),
+                f64::from(glyph.y + raster.bearing_y),
+                f64::from(glyph.x + raster.bearing_x + raster.width as f32),
+                f64::from(glyph.y + raster.bearing_y + raster.height as f32),
             );
             let bounds = xform.transform_rect_bbox(local);
             if let Some(rect) = self.clip_rect(bounds) {
+                let offset = self.push_glyph_mask(&raster.alpha);
                 self.primitives.push(TilePrimitive {
                     kind: prim_kind::GLYPH_MASK,
                     color_rgba,
@@ -696,10 +707,10 @@ impl PaintScene for TileScene {
                     w: rect.width() as f32,
                     h: rect.height() as f32,
                     radius: 0.0,
-                    extra0: f32::from_bits(glyph.id),
-                    atlas_offset: 0,
-                    atlas_w: 0,
-                    atlas_h: 0,
+                    extra0: 0.0,
+                    atlas_offset: offset,
+                    atlas_w: raster.width,
+                    atlas_h: raster.height,
                     _pad: 0,
                 });
             }
