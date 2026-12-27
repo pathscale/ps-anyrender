@@ -30,6 +30,9 @@ pub const TILE_RASTER_WGSL: &str = include_str!("../shaders/tile_raster.wgsl");
 /// WGSL compute shader source for compositing 512x512 tiles into an output surface.
 pub const TILE_PRESENT_WGSL: &str = include_str!("../shaders/tile_present.wgsl");
 
+/// WGSL compute shader source for frosted-glass `backdrop-filter: blur(...)` inside a 512x512 tile.
+pub const TILE_BACKDROP_BLUR_WGSL: &str = include_str!("../shaders/tile_backdrop_blur.wgsl");
+
 /// Primitive kind tag shared with `shaders/tile_raster.wgsl`.
 pub mod prim_kind {
     pub const FILL_ROUNDED_RECT: u32 = 0;
@@ -37,6 +40,7 @@ pub mod prim_kind {
     pub const BOX_SHADOW: u32 = 2;
     pub const GLYPH_MASK: u32 = 3;
     pub const IMAGE_RGBA8: u32 = 4;
+    pub const BACKDROP_BLUR: u32 = 5;
 }
 
 /// Uniform block matching `TileUniforms` in `shaders/tile_raster.wgsl`.
@@ -50,7 +54,25 @@ pub struct TileUniforms {
     pub prim_start: u32,
     pub prim_count: u32,
     pub clear_bgra: u32,
-    pub _pad: u32,
+    pub preserve_dst: u32,
+}
+
+/// Uniform block matching `BlurUniforms` in `shaders/tile_backdrop_blur.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlurUniforms {
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub rect_x: f32,
+    pub rect_y: f32,
+    pub rect_w: f32,
+    pub rect_h: f32,
+    pub radius: f32,
+    pub std_dev: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
 }
 
 /// Uniform block matching `PresentUniforms` in `shaders/tile_present.wgsl`.
@@ -367,7 +389,7 @@ impl TileGrid {
             prim_start: 0,
             prim_count: slot.primitives.len() as u32,
             clear_bgra,
-            _pad: 0,
+            preserve_dst: 0,
         };
         Some((uniforms, &slot.primitives))
     }
@@ -543,13 +565,44 @@ impl PaintScene for TileScene {
         transform: Affine,
         clip: &impl Shape,
         _filter: Option<Arc<Filter>>,
-        _backdrop_filter: Option<Arc<Filter>>,
+        backdrop_filter: Option<Arc<Filter>>,
     ) {
         let bounds = transform.transform_rect_bbox(clip.bounding_box());
         let next_clip = match self.clip_stack.last() {
             Some(prev) => prev.intersect(bounds),
             None => bounds,
         };
+        if let Some(bf) = backdrop_filter {
+            let mut max_sigma = 0.0f32;
+            for node in bf.nodes() {
+                if let anyrender::filters::FilterEffect::GaussianBlur(blur) = node.effect {
+                    max_sigma = max_sigma.max(blur.std_deviation);
+                }
+            }
+            if max_sigma > 0.0 && next_clip.width() > 0.0 && next_clip.height() > 0.0 {
+                let [a, b, c, d, _, _] = transform.as_coeffs();
+                let scale = ((a * a + b * b).sqrt() + (c * c + d * d).sqrt()) * 0.5;
+                let sigma = max_sigma * (scale as f32).max(1.0);
+                let radius = clip
+                    .as_rounded_rect()
+                    .map(|rr| (rr.radii().top_left * scale) as f32)
+                    .unwrap_or(0.0);
+                self.primitives.push(TilePrimitive {
+                    kind: prim_kind::BACKDROP_BLUR,
+                    color_rgba: 0,
+                    x: next_clip.x0 as f32,
+                    y: next_clip.y0 as f32,
+                    w: next_clip.width() as f32,
+                    h: next_clip.height() as f32,
+                    radius,
+                    extra0: sigma,
+                    atlas_offset: 0,
+                    atlas_w: 0,
+                    atlas_h: 0,
+                    _pad: 0,
+                });
+            }
+        }
         self.clip_stack.push(next_clip);
         self.alpha_stack.push(self.current_alpha() * alpha);
     }
