@@ -10,6 +10,12 @@ use peniko::{BlendMode, Color, Fill, FontData, StyleRef};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
+pub mod cpu_ref;
+#[cfg(feature = "wgpu")]
+pub mod metal_shim;
+#[cfg(feature = "wgpu")]
+pub mod wgpu_executor;
+
 /// Tile edge length in physical pixels (512x512 = 1 MiB per BGRA8 tile).
 pub const TILE_SIZE: u32 = 512;
 

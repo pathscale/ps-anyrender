@@ -12,9 +12,21 @@ rust-version.workspace = true
 [lib]
 name = "anyrender_tile_wgsl"
 
+[features]
+default = []
+wgpu = ["dep:wgpu", "dep:pollster", "dep:naga"]
+
 [dependencies]
 anyrender = { workspace = true }
 kurbo = { workspace = true }
 peniko = { workspace = true }
 color = { workspace = true }
 rustc-hash = { workspace = true }
+wgpu = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+naga = { version = "29", default-features = false, features = ["wgsl-in", "msl-out"], optional = true }
+
+[[example]]
+name = "tile_bench"
+path = "examples/tile_bench.rs"
+required-features = ["wgpu"]
