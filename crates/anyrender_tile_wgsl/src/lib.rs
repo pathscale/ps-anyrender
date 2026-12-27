@@ -715,10 +715,7 @@ impl PaintScene for TileScene {
                 if draw_rect.width() <= 0.0 || draw_rect.height() <= 0.0 {
                     return;
                 }
-                let (sx0, sy0, sx1, sy1) = if brush_transform.is_some()
-                    && img_world.width() > 0.0
-                    && img_world.height() > 0.0
-                {
+                let (sx0, sy0, sx1, sy1) = if img_world.width() > 0.0 && img_world.height() > 0.0 {
                     let u0 = ((draw_rect.x0 - img_world.x0) / img_world.width()).clamp(0.0, 1.0);
                     let v0 = ((draw_rect.y0 - img_world.y0) / img_world.height()).clamp(0.0, 1.0);
                     let u1 = ((draw_rect.x1 - img_world.x0) / img_world.width()).clamp(0.0, 1.0);

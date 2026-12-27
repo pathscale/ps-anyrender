@@ -27,7 +27,15 @@ wgpu = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 naga = { version = "29", default-features = false, features = ["wgsl-in", "msl-out"], optional = true }
 
+[dev-dependencies]
+anyrender_vello_cpu = { workspace = true }
+
 [[example]]
 name = "tile_bench"
 path = "examples/tile_bench.rs"
+required-features = ["wgpu"]
+
+[[example]]
+name = "tile_parity"
+path = "examples/tile_parity.rs"
 required-features = ["wgpu"]
