@@ -290,6 +290,10 @@ impl VelloCpuScenePainter {
         self.render_ctx.set_aliasing_threshold(threshold);
     }
 
+    pub fn set_fill_rule(&mut self, fill_rule: Fill) {
+        self.render_ctx.set_fill_rule(fill_rule);
+    }
+
     /// Reset the recorded scene and all per-frame backdrop bookkeeping.
     pub fn reset(&mut self) {
         self.render_ctx.reset();
