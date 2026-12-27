@@ -3,6 +3,7 @@ members = [
   "crates/anyrender",
   "crates/anyrender_serialize",
   "crates/anyrender_skia",
+  "crates/anyrender_tile_wgsl",
   "crates/anyrender_vello",
   "crates/anyrender_vello_cpu",
   "crates/anyrender_svg",
@@ -45,6 +46,7 @@ rust-version = "1.88.0"
 anyrender = { package = "ps-anyrender", version = "0.14.0", path = "./crates/anyrender" }
 anyrender_serialize = { version = "0.7.0", path = "./crates/anyrender_serialize" }
 anyrender_skia = { version = "0.11.0", path = "./crates/anyrender_skia" }
+anyrender_tile_wgsl = { package = "ps-anyrender-tile-wgsl", version = "0.1.0", path = "./crates/anyrender_tile_wgsl" }
 anyrender_vello = { package = "ps-anyrender-vello", version = "0.15.0", path = "./crates/anyrender_vello" }
 anyrender_vello_cpu = { package = "ps-anyrender-vello-cpu", version = "0.18.1", path = "./crates/anyrender_vello_cpu" }
 anyrender_vello_hybrid = { package = "ps-anyrender-vello-hybrid", version = "0.10.0", path = "./crates/anyrender_vello_hybrid" }

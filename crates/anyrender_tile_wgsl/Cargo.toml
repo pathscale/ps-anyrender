@@ -1,0 +1,20 @@
+[package]
+name = "ps-anyrender-tile-wgsl"
+version = "0.1.0"
+description = "512x512 tiled WGSL compute backend for AnyRender"
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "anyrender_tile_wgsl"
+
+[dependencies]
+anyrender = { workspace = true }
+kurbo = { workspace = true }
+peniko = { workspace = true }
+color = { workspace = true }
+rustc-hash = { workspace = true }
